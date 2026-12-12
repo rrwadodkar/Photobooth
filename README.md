@@ -27,10 +27,10 @@ A self-hosted photo library, AI face/scene organizer, memory video studio, and P
                   └───────────────────┘        └──────────────────────┘
 ```
 
-- **`openphoto_frontend`**: React + Vite production bundle served by Nginx (`FRONTEND_PORT`, default `3000`), proxying `/api/v1/` to `api` with strict CSP & security headers.
+- **`openphoto_frontend`**: React + Vite production bundle served by Nginx (`FRONTEND_PORT`, default `3000`), proxying `/api/v1/` requests to `api`.
 - **`openphoto_api`**: Static Go binary (`CGO_ENABLED=0`) handling auth, albums, photos, families, family groups, face/tag pipelines, memory reels, live file watcher, and library folder scanning.
-- **`openphoto_ai_worker`**: Unprivileged Python worker (`USER worker`) running **OpenCV YuNet + SFace** face detection/recognition, `ffmpeg` H.264 memory video rendering, and pluggable local vision LLM scene tagging.
-- **`openphoto_db` / `openphoto_redis` / `openphoto_vault`**: PostgreSQL 15, Redis 7, and HashiCorp Vault (`127.0.0.1`-bound in `docker-compose.yml`).
+- **`openphoto_ai_worker`**: Python worker running **OpenCV YuNet + SFace** face detection/recognition, `ffmpeg` H.264 memory video rendering, and pluggable local vision LLM scene tagging.
+- **`openphoto_db` / `openphoto_redis` / `openphoto_vault`**: PostgreSQL 15, Redis 7, and HashiCorp Vault.
 
 ---
 
@@ -122,8 +122,8 @@ Both scripts start `db`, `redis`, and `vault`, run pending migrations (`001`–`
 | `DB_USER` | `admin` | PostgreSQL username |
 | `DB_PASSWORD` | *(required)* | PostgreSQL password |
 | `DB_NAME` | `openphoto` | PostgreSQL database name |
-| `JWT_SECRET` | *(required)* | HMAC signing secret for session & media JWTs |
-| `SETTINGS_ENCRYPTION_KEY` | `""` | Optional dedicated key for AES-256-GCM encrypted API keys |
+| `JWT_SECRET` | *(required)* | Signing secret for user sessions |
+| `SETTINGS_ENCRYPTION_KEY` | `""` | Optional dedicated key for stored AI provider settings |
 | `VAULT_TOKEN` | `root` (dev) | Vault HTTP token |
 | `REDIS_PASSWORD` | `""` | Optional Redis password |
 | `ALLOW_REGISTRATION` | `true` | Set to `false` to disable self-registration on private servers |
@@ -145,20 +145,10 @@ Both scripts start `db`, `redis`, and `vault`, run pending migrations (`001`–`
 
 ---
 
-## Security Controls
-
-- **Authentication & Tokens**: User passwords hashed with `bcrypt`; AI provider API keys encrypted at rest in PostgreSQL using AES-256-GCM; server-side logout revocation (`POST /api/v1/auth/logout`) backed by Redis; media URL query tokens restricted strictly to `Scope == "media"`.
-- **Upload & Serving Safety**: Uploaded/edited images are verified via binary magic-byte inspection (`image/jpeg`, `image/png`, `image/webp`, `image/gif` only); media responses include `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`.
-- **SSRF, Path & CORS Guards**: AI endpoints reject non-HTTP schemes, embedded credentials, internal control-plane hostnames (`vault`, `redis`, `db`, `postgres`, `migrate`, `api`, `frontend`), link-local/metadata IPs (`169.254.0.0/16`), and HTTP redirects; filesystem paths evaluate symlinks (`filepath.EvalSymlinks`) inside `/library` and storage roots; `clientIP` trusts forwarded headers only from private/loopback reverse proxies.
-- **Container Isolation**: Internal DB/Redis/Vault/API ports bind to `127.0.0.1`; Nginx enforces CSP (`default-src 'self'`), `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`; `ai-worker` drops root privileges (`USER worker`) and runs with `cap_drop: ALL` and `no-new-privileges:true`.
-- **Public / WAN Deployment**: Terminate HTTPS (TLS 1.2/1.3) in front of Nginx and replace the dev Vault container with an initialized/unsealed Vault before exposing Photobooth to the public internet.
-
----
-
 ## Testing
 
 ```bash
-# Go API unit & security tests
+# Go API tests
 cd api && go test -count=1 ./...
 
 # AI worker Python tests (face detection, providers, memory video rendering)
