@@ -59,6 +59,21 @@ Launch **Edit photo** directly from the Lightbox to edit images non-destructivel
 
 ---
 
+## How Photobooth Differs from Google Photos
+
+| Capability | Photobooth | Google Photos |
+|-----------|------------|---------------|
+| **Where photos live** | **100% local photos on your own disk** — indexes existing folders read-only in place (`/library`) without copying or uploading to third-party servers | Cloud-hosted on Google servers; requires uploading library |
+| **Folder & album sync** | **Subfolder-native albums** + live file watcher (`SCAN_INTERVAL`, `WATCH_INTERVAL`), with per-user subfolder selection (**Settings → My Photo Folder**) | Flat cloud timeline; local OS folders are not preserved as synced albums |
+| **Image quality & storage limits** | **Original full resolution always**, zero compression tiers, no 15 GB quota or monthly storage subscription | Shared 15 GB account quota across Drive/Gmail/Photos; paid plans or Storage Saver compression |
+| **AI privacy & model choice** | **Local-first AI** using OpenCV YuNet/SFace and your choice of **Ollama, LM Studio, llama.cpp, vLLM, LocalAI**, or custom endpoints on your own hardware/LAN | Proprietary cloud AI pipelines on Google infrastructure |
+| **Photo editing** | **Built-in Photoshop-style Photo Studio**: multi-layer Paint/Text/Shape stack, 8 blend modes, privacy blur/mosaic brush, RGB histogram, 16 adjustments, 12 presets, Before/After wipe & 30-step Undo | Basic mobile/web crop, exposure sliders, and limited cloud presets |
+| **Organization beyond albums** | **People + Families + Family Groups** hierarchy to browse photos across whole households together, plus configurable tag density (`0–100`) & photos-per-tag limits | Individual People/Pets grouping and fixed tag search |
+| **Memory videos** | **Prompt-to-video + auto-curated 720p Ken Burns MP4 reels** generated locally by `ffmpeg` for any album, person, tag, or custom text prompt | Automated cloud highlight slideshows without custom local rendering prompts |
+| **Hosting footprint** | **Portable single-command Docker stack** (`deploy.sh` / `deploy.ps1`) running on laptop, home NAS, server, or 64-bit Raspberry Pi | Managed SaaS only (cannot be self-hosted) |
+
+---
+
 ## System Requirements
 
 | Component | Minimum (Core App + Face Detection) | Recommended (With Local Vision LLM) |
