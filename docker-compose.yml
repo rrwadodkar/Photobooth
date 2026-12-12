@@ -1,0 +1,172 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: openphoto_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-admin}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      POSTGRES_DB: ${DB_NAME:-openphoto}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-admin} -d ${DB_NAME:-openphoto}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: openphoto_redis
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - CHOWN
+      - FOWNER
+      - DAC_OVERRIDE
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+
+  api:
+    build: ./api
+    container_name: openphoto_api
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    environment:
+          DB_URL: postgres://${DB_USER:-admin}:${DB_PASSWORD:?DB_PASSWORD is required}@db:5432/${DB_NAME:-openphoto}?sslmode=disable
+          VAULT_ADDR: vault:8200
+          VAULT_TOKEN: ${VAULT_TOKEN:-root}
+          STORAGE_PATH: /data/storage
+          JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+          SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-}
+          REDIS_ADDR: redis:6379
+          REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+          ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
+          ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+          # Library scanner (scan-in-place): index a read-only mounted photo
+          # folder + auto-tag new photos. The folder is mounted under /library
+          # (see volumes). Set LIBRARY_DIR to enable scanning.
+          LIBRARY_DIR: /library
+          SCAN_INTERVAL: ${SCAN_INTERVAL:-60s}
+          WATCH_INTERVAL: ${WATCH_INTERVAL:-4s}
+          INGEST_USER: ${INGEST_USER:-ingest}
+          INGEST_PASSWORD: ${INGEST_PASSWORD:-ingest}
+          INGEST_ALBUM: ${INGEST_ALBUM:-Scans}
+    volumes:
+      - storage_data:/data/storage
+      # Read-only photo library mounted into the container; the scanner indexes
+      # it in place (references files, never copies/moves them). Override the
+      # host folder with LIBRARY_HOST_DIR (e.g. LIBRARY_HOST_DIR=D:/Photos).
+      - ${LIBRARY_HOST_DIR:-./library}:/library:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  ai-worker:
+    build:
+      context: .
+      dockerfile: ai_worker/Dockerfile
+    container_name: openphoto_ai_worker
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      VAULT_ADDR: vault:8200
+      INFERENCE_PROVIDER: ${INFERENCE_PROVIDER:-ollama}
+      INFERENCE_BASE_URL: ${INFERENCE_BASE_URL:-}
+      INFERENCE_MODEL: ${INFERENCE_MODEL:-}
+      INFERENCE_API_KEY: ${INFERENCE_API_KEY:-}
+      INFERENCE_FALLBACK_PROVIDERS: ${INFERENCE_FALLBACK_PROVIDERS:-}
+      INFERENCE_ENDPOINTS: ${INFERENCE_ENDPOINTS:-}
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llava:7b}
+      LMSTUDIO_HOST: ${LMSTUDIO_HOST:-http://host.docker.internal:1234/v1}
+      LMSTUDIO_MODEL: ${LMSTUDIO_MODEL:-auto}
+      LLAMACPP_HOST: ${LLAMACPP_HOST:-http://host.docker.internal:8081/v1}
+      LLAMACPP_MODEL: ${LLAMACPP_MODEL:-auto}
+    extra_hosts:
+      # Allow the container to reach Ollama running on the host.
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - redis
+
+  frontend:
+    build: ./frontend
+    container_name: openphoto_frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      - api
+
+  vault:
+    image: hashicorp/vault:1.15
+    container_name: openphoto_vault
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8200:8200"
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_TOKEN:-root}
+      VAULT_ADDR: "http://0.0.0.0:8200"
+    volumes:
+      - vault_data:/vault_data
+
+
+  migrate:
+    image: postgres:15-alpine
+    container_name: openphoto_migrate
+    environment:
+      PGPASSWORD: ${DB_PASSWORD:-secretpassword}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        echo "Waiting for main database (db) to be ready..." &&
+        while ! pg_isready -U ${DB_USER:-admin} -d ${DB_NAME:-openphoto} -h db -p 5432; do
+          echo "Waiting for database..." && sleep 5;
+        done &&
+        psql -U ${DB_USER:-admin} -d ${DB_NAME:-openphoto} -h db -p 5432 -c "CREATE TABLE IF NOT EXISTS schema_migrations (filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());" &&
+        echo "Running pending migrations from /migrations/ in order" &&
+        for f in /migrations/*.sql; do
+          name=$$(basename "$$f");
+          applied=$$(psql -U ${DB_USER:-admin} -d ${DB_NAME:-openphoto} -h db -p 5432 -tAc "SELECT 1 FROM schema_migrations WHERE filename='$$name'");
+          if [ "$$applied" = "1" ]; then
+            echo ">>> Skipping already applied $$name";
+            continue;
+          fi;
+          echo ">>> Applying $$name" &&
+          psql -v ON_ERROR_STOP=1 -U ${DB_USER:-admin} -d ${DB_NAME:-openphoto} -h db -p 5432 -f "$$f" &&
+          psql -U ${DB_USER:-admin} -d ${DB_NAME:-openphoto} -h db -p 5432 -c "INSERT INTO schema_migrations (filename) VALUES ('$$name') ON CONFLICT DO NOTHING;" ||
+          { echo "Migration $$name failed"; exit 1; };
+        done &&
+        echo "Migration finished."
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations:/migrations
+    depends_on:
+      db:
+        condition: service_healthy
+
+
+volumes:
+  postgres_data:
+  storage_data:
+  redis_data:
+  vault_data:

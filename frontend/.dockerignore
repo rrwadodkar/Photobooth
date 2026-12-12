@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.py
+.testimg/
+tmp/
+dev/
+*.log
+.DS_Store
+Thumbs.db

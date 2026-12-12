@@ -1,0 +1,44 @@
+# Env & secret property files
+.env
+.env.*
+!.env.example
+*.properties
+!*.properties.example
+
+# Go binaries
+*.exe
+bin/
+
+# Python caches & virtual environments
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Node dependencies & build output
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Local data & scratch test fixtures
+data/
+register.json
+test-*.json
+.testimg/venv/
+.testimg/*.txt
+.testimg/*.py
+.testimg/*.mjs
+.testimg/*.png
+frontend/.testimg/
+frontend/tmp/
+frontend/dev/
+library/*.jpg
+library/*.jpeg
+library/*.png
+library/*.mp4
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db

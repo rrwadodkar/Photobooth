@@ -1,0 +1,28 @@
+# Photobooth Environment Properties (pass via ./deploy.sh prod.properties or ./deploy.ps1 -EnvFile prod.properties)
+FRONTEND_PORT=3000
+API_PORT=8080
+ALLOWED_ORIGINS=https://photos.example.com
+
+DB_USER=photobooth
+DB_PASSWORD=CHANGE_ME_STRONG_DB_PASSWORD
+DB_NAME=openphoto
+
+JWT_SECRET=CHANGE_ME_RANDOM_64_CHAR_HEX_JWT_SECRET
+SETTINGS_ENCRYPTION_KEY=CHANGE_ME_RANDOM_64_CHAR_HEX_SETTINGS_KEY
+VAULT_TOKEN=CHANGE_ME_RANDOM_VAULT_TOKEN
+REDIS_PASSWORD=
+
+ALLOW_REGISTRATION=false
+
+# Set this to the directory of photos on the target server / Raspberry Pi
+LIBRARY_HOST_DIR=/mnt/photos
+SCAN_INTERVAL=60s
+WATCH_INTERVAL=4s
+INGEST_USER=ingest
+INGEST_PASSWORD=CHANGE_ME_INGEST_PASSWORD
+INGEST_ALBUM=Scans
+
+# Point to Ollama/LM Studio on the host or another machine on your LAN
+INFERENCE_PROVIDER=ollama
+OLLAMA_HOST=http://host.docker.internal:11434
+OLLAMA_MODEL=llava:7b

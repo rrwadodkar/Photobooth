@@ -1,0 +1,8 @@
+# AI Worker Dependencies (Ollama vision)
+# No local ML frameworks — inference is delegated to an Ollama vision model.
+# Plain Redis list queue (no RQ): the Go API pushes JSON jobs directly.
+requests
+redis
+# Local OpenCV YuNet+SFace face detection/recognition (detect_faces task)
+opencv-python-headless==4.10.0.84
+numpy<2

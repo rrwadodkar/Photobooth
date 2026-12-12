@@ -1,0 +1,42 @@
+# Git
+.git
+.github
+
+# Env files
+.env
+.env.example
+
+# Go cache and binaries
+go.sum.tmp
+pkg/
+bin/
+vendor/
+
+# Python virtual environments (not source code)
+__pycache__/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Docker compose overrides (use docker-compose.override.yml instead)
+docker-compose.override.yml
+
+# Node modules (frontend)
+node_modules/
+frontend/node_modules/
+
+# Build artifacts
+largest_prime.exe
+*.exe
