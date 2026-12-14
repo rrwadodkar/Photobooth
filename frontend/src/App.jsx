@@ -4,6 +4,7 @@ import Auth from './views/Auth';
 import Home from './views/Home';
 import Albums from './views/Albums';
 import AlbumDetail from './views/AlbumDetail';
+import Trips from './views/Trips';
 import People from './views/People';
 import PersonDetail from './views/PersonDetail';
 import Families from './views/Families';
@@ -334,6 +335,7 @@ function Shell({ onExpired, onLogout }) {
   const navItems = [
     { id: 'home', label: 'Home', icon: 'home' },
     { id: 'albums', label: 'Albums', icon: 'albums', count: albums.length },
+    { id: 'trips', label: 'Trips', icon: 'calendar' },
     { id: 'people', label: 'People', icon: 'people', count: lib.people.length },
     { id: 'families', label: 'Families', icon: 'users', count: (lib.families || []).length },
     { id: 'family-groups', label: 'Family groups', icon: 'users', count: (lib.familyGroups || []).length },
@@ -468,6 +470,9 @@ function Shell({ onExpired, onLogout }) {
             onCreateAlbum={() => setAlbumOpen(true)}
             onUpload={openUpload}
           />
+        )}
+        {view === 'trips' && (
+          <Trips onOpenAlbum={openAlbum} />
         )}
         {view === 'album' && (
           <AlbumDetail

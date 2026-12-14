@@ -22,8 +22,8 @@ RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/api ./cmd/main.go
 # --- STAGE 2: Final Minimal Image ---
 FROM alpine:latest
 
-# Install ca-certificates and tzdata for HTTPS requests and timezone data
-RUN apk --no-cache add ca-certificates tzdata
+# Install ca-certificates, tzdata, and ffmpeg (video thumbnails & metadata probing)
+RUN apk --no-cache add ca-certificates tzdata ffmpeg
 
 # Set the working directory inside the container
 WORKDIR /root/

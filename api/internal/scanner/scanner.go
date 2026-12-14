@@ -29,9 +29,10 @@ import (
 	"photobooth-api/pkg/storage"
 )
 
-// imageExts are the file extensions the scanner treats as candidate photos.
+// imageExts are the file extensions the scanner treats as candidate media (photos and videos).
 var imageExts = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".webp": true,
+	".mp4": true, ".m4v": true, ".mov": true, ".webm": true, ".mkv": true, ".3gp": true, ".avi": true,
 }
 
 // Config configures the library scanner.
@@ -1011,7 +1012,7 @@ func (s *Scanner) scanOnceForTarget(ctx context.Context, job *domain.ScanJob, sc
 
 // indexFileFor creates a database reference (no bytes copied) to abs under targetUserID/targetAlbumID.
 func (s *Scanner) indexFileFor(ctx context.Context, abs string, targetUserID, targetAlbumID uuid.UUID) (uuid.UUID, error) {
-	contentType, err := sniffImage(abs)
+	contentType, isVid, err := sniffMedia(abs)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -1020,7 +1021,37 @@ func (s *Scanner) indexFileFor(ctx context.Context, abs string, targetUserID, ta
 		"source":       "library",
 		"content_type": contentType,
 	}
-	if pm, merr := exif.ExtractMetadata(abs); merr == nil && pm != nil {
+	if isVid {
+		meta["media_type"] = "video"
+		if vm, verr := exif.ExtractVideoMetadata(abs); verr == nil && vm != nil {
+			if vm.Width > 0 && vm.Height > 0 {
+				meta["width"] = vm.Width
+				meta["height"] = vm.Height
+				meta["aspect_ratio"] = float64(vm.Width) / float64(vm.Height)
+			}
+			if vm.DurationSeconds > 0 {
+				meta["duration"] = vm.DurationSeconds
+			}
+			if vm.Make != "" {
+				meta["make"] = vm.Make
+			}
+			if vm.Model != "" {
+				meta["camera"] = vm.Model
+			} else if vm.Make != "" {
+				meta["camera"] = vm.Make
+			}
+			if vm.TakenAt != nil {
+				meta["taken_at"] = vm.TakenAt.UTC().Format(time.RFC3339)
+			}
+			if vm.GPS != nil {
+				meta["gps"] = map[string]interface{}{
+					"lat": vm.GPS.Lat, "lng": vm.GPS.Lng,
+					"alt": vm.GPS.Alt, "accuracy": vm.GPS.Accuracy,
+				}
+				meta["location"] = map[string]interface{}{"lat": vm.GPS.Lat, "lng": vm.GPS.Lng}
+			}
+		}
+	} else if pm, merr := exif.ExtractMetadata(abs); merr == nil && pm != nil {
 		if pm.Width > 0 && pm.Height > 0 {
 			meta["width"] = pm.Width
 			meta["height"] = pm.Height
@@ -1088,21 +1119,50 @@ func (s *Scanner) indexFileFor(ctx context.Context, abs string, targetUserID, ta
 	return photo.ID, nil
 }
 
-// sniffImage reports the detected content type of an image file, or an error if
-// it is not a recognized image.
-func sniffImage(abs string) (string, error) {
+// sniffMedia reports the detected content type of an image or video file and whether it is video.
+func sniffMedia(abs string) (string, bool, error) {
 	f, err := os.Open(abs)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer f.Close()
 
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(f, head)
-	contentType := http.DetectContentType(head[:n])
-	if !strings.HasPrefix(contentType, "image/") {
-		return "", fmt.Errorf("not an image (detected %q)", contentType)
+	b := head[:n]
+	ext := strings.ToLower(filepath.Ext(abs))
+
+	if len(b) >= 12 && string(b[4:8]) == "ftyp" {
+		brand := strings.ToLower(string(b[8:12]))
+		switch {
+		case strings.HasPrefix(brand, "qt") || ext == ".mov":
+			return "video/quicktime", true, nil
+		case strings.HasPrefix(brand, "3g"):
+			return "video/3gpp", true, nil
+		default:
+			return "video/mp4", true, nil
+		}
 	}
-	return contentType, nil
+	if len(b) >= 4 && b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3 {
+		if strings.Contains(strings.ToLower(string(b)), "webm") || ext == ".webm" {
+			return "video/webm", true, nil
+		}
+		return "video/x-matroska", true, nil
+	}
+	if len(b) >= 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "AVI " {
+		return "video/x-msvideo", true, nil
+	}
+	if len(b) >= 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "WEBP" {
+		return "image/webp", false, nil
+	}
+
+	contentType := http.DetectContentType(b)
+	if strings.HasPrefix(contentType, "image/") {
+		return contentType, false, nil
+	}
+	if strings.HasPrefix(contentType, "video/") {
+		return contentType, true, nil
+	}
+	return "", false, fmt.Errorf("not a supported image or video (detected %q)", contentType)
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -38,10 +39,22 @@ type Handler struct {
 	PhotoTagService *service.PhotoTagService   // Person tags on photos
 	FaceService     *service.FaceService       // Automatic face detection + matching
 	TagService      *service.TagService        // AI keyword tags and EXIF location
-	Scanner         *scanner.Scanner           // Library folder scanner (manual trigger)
-	MemoryService   *service.MemoryService     // Auto-curated memory highlight videos
-	FamilyService   *service.FamilyService     // User-defined families grouping people
+	Scanner         *scanner.Scanner            // Library folder scanner (manual trigger)
+	MemoryService   *service.MemoryService      // Auto-curated memory highlight videos
+	FamilyService   *service.FamilyService      // User-defined families grouping people
+	SpamService     *service.SpamService        // Automated spam/clutter album classifier
+	OrganizeService *service.OrganizeService    // Duplicate scan & auto-organize by Place / Timeline Months
+	MaxUploadBytes  int64                       // Configurable single/chunked upload cap (defaults to 4 GiB)
 	ReadyCheck      func(context.Context) error // Optional readiness probe (DB/Redis)
+}
+
+const defaultMaxUploadBytes int64 = 4 << 30 // 4 GiB
+
+func (h *Handler) maxUploadLimit() int64 {
+	if h.MaxUploadBytes > 0 {
+		return h.MaxUploadBytes
+	}
+	return defaultMaxUploadBytes
 }
 
 func NewHandler(authSvc *service.AuthService, albumSvc *service.AlbumService, vaultClient *service.VaultClient, aiClient *ai.Client, photoSvc *service.PhotoService, fileStore *storage.FileSystemManager, personSvc *service.PersonService, tagSvc *service.PhotoTagService, faceSvc *service.FaceService, tagSvcTag *service.TagService, scannerSvc *scanner.Scanner) *Handler {
@@ -273,17 +286,54 @@ func (h *Handler) UploadPhotoHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Limit upload size (25 MB) to avoid unbounded requests.
-	r.Body = http.MaxBytesReader(w, r.Body, 25<<20)
-	file, header, err := r.FormFile("file")
+	// Stream multipart upload directly into storage (supports multi-GB videos up to MaxUploadBytes).
+	maxBytes := h.maxUploadLimit()
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	mr, err := r.MultipartReader()
 	if err != nil {
+		respondError(w, http.StatusBadRequest, map[string]string{"error": "missing multipart/form-data upload"})
+		return
+	}
+	var (
+		filePart        io.ReadCloser
+		origFilename    string
+		partContentType string
+	)
+	for {
+		part, perr := mr.NextPart()
+		if perr == io.EOF {
+			break
+		}
+		if perr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(perr, &maxErr) {
+				respondError(w, http.StatusRequestEntityTooLarge, map[string]string{"error": fmt.Sprintf("upload exceeds %d MB limit", maxBytes>>20)})
+				return
+			}
+			respondError(w, http.StatusBadRequest, map[string]string{"error": "failed to read multipart upload"})
+			return
+		}
+		if part.FormName() == "file" {
+			filePart = part
+			origFilename = part.FileName()
+			partContentType = part.Header.Get("Content-Type")
+			break
+		}
+		_ = part.Close()
+	}
+	if filePart == nil {
 		respondError(w, http.StatusBadRequest, map[string]string{"error": "missing 'file' part in multipart form"})
 		return
 	}
-	defer file.Close()
+	defer filePart.Close()
 
-	photo, err := h.PhotoService.UploadPhoto(r.Context(), userID, albumID, file, header.Header.Get("Content-Type"), header.Filename)
+	photo, err := h.PhotoService.UploadPhoto(r.Context(), userID, albumID, filePart, partContentType, origFilename)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			respondError(w, http.StatusRequestEntityTooLarge, map[string]string{"error": fmt.Sprintf("upload exceeds %d MB limit", maxBytes>>20)})
+			return
+		}
 		if errors.Is(err, service.ErrUnsupportedImageType) {
 			respondError(w, http.StatusUnsupportedMediaType, map[string]string{"error": err.Error()})
 			return
@@ -296,13 +346,11 @@ func (h *Handler) UploadPhotoHandler(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		respondError(w, http.StatusInternalServerError, map[string]string{"error": "failed to store photo"})
+		respondError(w, http.StatusInternalServerError, map[string]string{"error": "failed to store media"})
 		return
 	}
-	// Automatically detect + tag faces in the background so the photo arrives
-	// already identified where the user's reference library allows. Non-blocking.
-	// (PhotoService.UploadPhoto already triggers TagService.ProcessMetadata.)
-	if h.FaceService != nil {
+	// Automatically detect + tag faces in the background (OOM-safe for videos). Non-blocking.
+	if h.FaceService != nil && !service.IsVideoMIME(partContentType) {
 		go func() {
 			if _, err := h.FaceService.AutotagPhoto(context.Background(), userID, photo.ID); err != nil {
 				log.Printf("autotag failed for photo %s: %v", photo.ID, err)
@@ -313,9 +361,229 @@ func (h *Handler) UploadPhotoHandler(w http.ResponseWriter, r *http.Request) {
 		"id":         photo.ID,
 		"album_id":   photo.AlbumID,
 		"file_path":  photo.FilePath,
+		"metadata":   photo.Metadata,
 		"created_at": photo.CreatedAt,
 		"url":        "/api/v1/photos/" + photo.ID.String(),
 	})
+}
+
+// --- Resumable Chunked Upload Handlers (for large mobile video uploads) ---
+
+// CreateUploadSessionHandler starts a resumable upload session into an album.
+func (h *Handler) CreateUploadSessionHandler(w http.ResponseWriter, r *http.Request) {
+	userID := GetUserIDFromContext(r.Context())
+	if userID == uuid.Nil {
+		respondError(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	var req struct {
+		AlbumID     string `json:"album_id"`
+		Filename    string `json:"filename"`
+		ContentType string `json:"content_type"`
+		TotalSize   int64  `json:"total_size"`
+		SHA256      string `json:"sha256"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	albumID, err := uuid.Parse(strings.TrimSpace(req.AlbumID))
+	if err != nil {
+		respondError(w, http.StatusBadRequest, map[string]string{"error": "invalid album_id"})
+		return
+	}
+	if req.TotalSize < 0 || (h.maxUploadLimit() > 0 && req.TotalSize > h.maxUploadLimit()) {
+		respondError(w, http.StatusRequestEntityTooLarge, map[string]string{"error": fmt.Sprintf("total_size exceeds %d MB limit", h.maxUploadLimit()>>20)})
+		return
+	}
+	albums, err := h.AlbumService.GetAlbumsByUserID(r.Context(), userID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, map[string]string{"error": "failed to load albums"})
+		return
+	}
+	owned := false
+	for _, a := range albums {
+		if a.ID == albumID {
+			owned = true
+			break
+		}
+	}
+	if !owned {
+		respondError(w, http.StatusNotFound, map[string]string{"error": "album not found"})
+		return
+	}
+
+	sess, existing, err := h.PhotoService.CreateUploadSession(r.Context(), userID, albumID, req.Filename, req.ContentType, req.TotalSize, req.SHA256)
+	if err != nil {
+		if errors.Is(err, service.ErrDuplicatePhoto) && existing != nil {
+			respondJSON(w, http.StatusConflict, map[string]interface{}{
+				"error":             "duplicate media already exists",
+				"existing_photo_id": existing.ID,
+				"url":               "/api/v1/photos/" + existing.ID.String(),
+			})
+			return
+		}
+		respondError(w, http.StatusInternalServerError, map[string]string{"error": "failed to create upload session"})
+		return
+	}
+	respondJSON(w, http.StatusCreated, map[string]interface{}{
+		"upload_id":      sess.ID,
+		"album_id":       sess.AlbumID,
+		"filename":       sess.Filename,
+		"total_size":     sess.TotalSize,
+		"uploaded_bytes": sess.UploadedBytes,
+		"chunk_size":     8 << 20, // recommended 8 MB chunk size
+		"status":         sess.Status,
+	})
+}
+
+// GetUploadSessionHandler returns the current byte offset for a resumable upload.
+func (h *Handler) GetUploadSessionHandler(w http.ResponseWriter, r *http.Request) {
+	userID := GetUserIDFromContext(r.Context())
+	if userID == uuid.Nil {
+		respondError(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	uploadID, err := uuid.Parse(mux.Vars(r)["id"])
+	if err != nil {
+		respondError(w, http.StatusBadRequest, map[string]string{"error": "invalid upload_id"})
+		return
+	}
+	sess, err := h.PhotoService.GetUploadSession(r.Context(), userID, uploadID)
+	if err != nil {
+		respondError(w, http.StatusNotFound, map[string]string{"error": "upload session not found"})
+		return
+	}
+	respondJSON(w, http.StatusOK, sess)
+}
+
+// AppendUploadChunkHandler appends a binary chunk to an active resumable upload.
+// Accepts offset via `?offset=<bytes>` query param, `Upload-Offset` header, or `Content-Range: bytes <start>-<end>/<total>`.
+func (h *Handler) AppendUploadChunkHandler(w http.ResponseWriter, r *http.Request) {
+	userID := GetUserIDFromContext(r.Context())
+	if userID == uuid.Nil {
+		respondError(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	uploadID, err := uuid.Parse(mux.Vars(r)["id"])
+	if err != nil {
+		respondError(w, http.StatusBadRequest, map[string]string{"error": "invalid upload_id"})
+		return
+	}
+	offset, ok := parseChunkOffset(r)
+	if !ok {
+		respondError(w, http.StatusBadRequest, map[string]string{"error": "missing or invalid chunk offset (use ?offset=, Upload-Offset, or Content-Range)"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 128<<20) // up to 128 MB per chunk request
+	sess, err := h.PhotoService.AppendUploadChunk(r.Context(), userID, uploadID, offset, r.Body, h.maxUploadLimit())
+	if err != nil {
+		if errors.Is(err, service.ErrUploadSessionNotFound) {
+			respondError(w, http.StatusNotFound, map[string]string{"error": "upload session not found"})
+			return
+		}
+		if errors.Is(err, service.ErrChunkOffsetMismatch) && sess != nil {
+			respondJSON(w, http.StatusConflict, map[string]interface{}{
+				"error":          "chunk offset mismatch",
+				"uploaded_bytes": sess.UploadedBytes,
+			})
+			return
+		}
+		respondError(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	respondJSON(w, http.StatusOK, sess)
+}
+
+func parseChunkOffset(r *http.Request) (int64, bool) {
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		return v, err == nil && v >= 0
+	}
+	if raw := strings.TrimSpace(r.Header.Get("Upload-Offset")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		return v, err == nil && v >= 0
+	}
+	if cr := strings.TrimSpace(r.Header.Get("Content-Range")); strings.HasPrefix(strings.ToLower(cr), "bytes ") {
+		rangeSpec := strings.TrimSpace(cr[6:])
+		slashParts := strings.SplitN(rangeSpec, "/", 2)
+		dashParts := strings.SplitN(slashParts[0], "-", 2)
+		if len(dashParts) == 2 {
+			v, err := strconv.ParseInt(strings.TrimSpace(dashParts[0]), 10, 64)
+			return v, err == nil && v >= 0
+		}
+	}
+	return 0, false
+}
+
+// CompleteUploadSessionHandler finalizes a resumable upload into the target album.
+func (h *Handler) CompleteUploadSessionHandler(w http.ResponseWriter, r *http.Request) {
+	userID := GetUserIDFromContext(r.Context())
+	if userID == uuid.Nil {
+		respondError(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	uploadID, err := uuid.Parse(mux.Vars(r)["id"])
+	if err != nil {
+		respondError(w, http.StatusBadRequest, map[string]string{"error": "invalid upload_id"})
+		return
+	}
+	photo, err := h.PhotoService.CompleteUploadSession(r.Context(), userID, uploadID)
+	if err != nil {
+		if errors.Is(err, service.ErrUploadSessionNotFound) {
+			respondError(w, http.StatusNotFound, map[string]string{"error": "upload session not found"})
+			return
+		}
+		if errors.Is(err, service.ErrUnsupportedImageType) {
+			respondError(w, http.StatusUnsupportedMediaType, map[string]string{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, service.ErrDuplicatePhoto) && photo != nil {
+			respondJSON(w, http.StatusConflict, map[string]interface{}{
+				"error":             "duplicate media already exists",
+				"existing_photo_id": photo.ID,
+				"url":               "/api/v1/photos/" + photo.ID.String(),
+			})
+			return
+		}
+		if errors.Is(err, service.ErrChunkOffsetMismatch) {
+			respondError(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		respondError(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if h.FaceService != nil {
+		go func() {
+			if _, err := h.FaceService.AutotagPhoto(context.Background(), userID, photo.ID); err != nil {
+				log.Printf("autotag failed for completed upload %s: %v", photo.ID, err)
+			}
+		}()
+	}
+	respondJSON(w, http.StatusCreated, map[string]interface{}{
+		"id":         photo.ID,
+		"album_id":   photo.AlbumID,
+		"file_path":  photo.FilePath,
+		"metadata":   photo.Metadata,
+		"created_at": photo.CreatedAt,
+		"url":        "/api/v1/photos/" + photo.ID.String(),
+	})
+}
+
+// AbortUploadSessionHandler cancels and cleans up a chunked upload session.
+func (h *Handler) AbortUploadSessionHandler(w http.ResponseWriter, r *http.Request) {
+	userID := GetUserIDFromContext(r.Context())
+	if userID == uuid.Nil {
+		respondError(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	uploadID, err := uuid.Parse(mux.Vars(r)["id"])
+	if err != nil {
+		respondError(w, http.StatusBadRequest, map[string]string{"error": "invalid upload_id"})
+		return
+	}
+	_ = h.PhotoService.AbortUploadSession(r.Context(), userID, uploadID)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // ListPhotosHandler returns all photos in an album.
@@ -450,13 +718,14 @@ func (h *Handler) servePhotoFile(w http.ResponseWriter, r *http.Request, photo *
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "private, max-age=86400")
-	w.Header().Set("Content-Length", strconv.FormatInt(fileSize(servePath), 10))
+	// Let http.ServeFile handle Content-Length and HTTP Range (206 Partial Content) for video seeking.
 	http.ServeFile(w, r, servePath)
 }
 
 func isSafeServedImageMIME(ct string) bool {
 	switch strings.ToLower(strings.TrimSpace(ct)) {
-	case "image/jpeg", "image/png", "image/webp", "image/gif":
+	case "image/jpeg", "image/png", "image/webp", "image/gif",
+		"video/mp4", "video/quicktime", "video/webm", "video/x-matroska", "video/3gpp", "video/x-msvideo":
 		return true
 	default:
 		return false

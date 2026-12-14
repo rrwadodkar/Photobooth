@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -82,12 +83,24 @@ func (s *FaceService) AutotagPhoto(ctx context.Context, userID, photoID uuid.UUI
 		return nil, fmt.Errorf("photo not found")
 	}
 
-	// Read the image bytes from storage and base64 for the worker.
+	// Read the image bytes (or video thumbnail) from storage and base64 for the worker.
 	absPath, err := s.fileStore.Resolve(photo.FilePath)
 	if err != nil {
 		return nil, fmt.Errorf("resolve photo path: %w", err)
 	}
-	raw, err := os.ReadFile(absPath)
+	readPath := absPath
+	if storage.IsVideoExt(absPath) || isVideoPhoto(photo) {
+		thumbPath, terr := s.fileStore.EnsureThumbnail(photoID, absPath)
+		if terr != nil {
+			// Videos without an extracted frame cannot run OpenCV face detection,
+			// so mark scanned with 0 detections cleanly instead of reading GBs into RAM.
+			_ = s.repo.ReplaceDetectedFaces(ctx, photoID, nil)
+			_ = s.repo.MarkPhotoFaceScanned(ctx, photoID)
+			return &AutotagResult{PhotoID: photoID}, nil
+		}
+		readPath = thumbPath
+	}
+	raw, err := os.ReadFile(readPath)
 	if err != nil {
 		return nil, fmt.Errorf("read photo: %w", err)
 	}
@@ -191,6 +204,19 @@ func (s *FaceService) ListDetectedFacesForPhoto(ctx context.Context, userID, pho
 		return nil, fmt.Errorf("photo not found")
 	}
 	return faces, nil
+}
+
+func isVideoPhoto(p *domain.Photo) bool {
+	if p == nil || p.Metadata == nil {
+		return false
+	}
+	if mt, _ := p.Metadata["media_type"].(string); strings.EqualFold(mt, "video") {
+		return true
+	}
+	if ct, _ := p.Metadata["content_type"].(string); strings.HasPrefix(strings.ToLower(ct), "video/") {
+		return true
+	}
+	return false
 }
 
 // bestMatch finds the nearest enrolled person and the nearest *different*

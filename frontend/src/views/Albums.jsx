@@ -1,12 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useLibrary } from '../state/library';
+import { getSpamAlbum, scanSpamAlbum } from '../lib/api';
 import AlbumCard from '../components/AlbumCard';
 import NewAlbumModal from '../components/NewAlbumModal';
 import { EmptyState } from '../components/ui/EmptyState';
 import { Icon } from '../components/ui/Icon';
 
 /**
- * Albums — browse, filter, and create collections.
+ * Albums — browse, filter, and create collections, plus inspect the Smart Spam album.
  * Props: onOpenAlbum, onCreateAlbum, onUpload
  */
 export default function Albums({ onOpenAlbum, onCreateAlbum, onUpload }) {
@@ -16,6 +17,32 @@ export default function Albums({ onOpenAlbum, onCreateAlbum, onUpload }) {
   const error = lib.error || '';
   const [newOpen, setNewOpen] = useState(false);
   const [filter, setFilter] = useState('all');
+  const [spamCount, setSpamCount] = useState(null);
+  const [spamScanning, setSpamScanning] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    getSpamAlbum()
+      .then((res) => {
+        if (active) setSpamCount(res?.album?.count ?? res?.photos?.length ?? 0);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [albums.length]);
+
+  const handleQuickSpamScan = async () => {
+    if (spamScanning) return;
+    setSpamScanning(true);
+    try {
+      const res = await scanSpamAlbum();
+      setSpamCount(res?.summary?.spam_count ?? res?.photos?.length ?? 0);
+      onOpenAlbum?.({ id: 'spam', title: 'Spam' });
+    } catch {
+      onOpenAlbum?.({ id: 'spam', title: 'Spam' });
+    } finally {
+      setSpamScanning(false);
+    }
+  };
 
   const sorted = useMemo(
     () => [...albums].sort((a, b) => new Date(b?.created_at || 0) - new Date(a?.created_at || 0)),
@@ -176,6 +203,33 @@ export default function Albums({ onOpenAlbum, onCreateAlbum, onUpload }) {
               ))}
             </div>
           )}
+
+          <div className="spam-banner" role="region" aria-label="Smart Spam Album">
+            <div>
+              <p className="kicker">Smart filter</p>
+              <h3>Spam &amp; Clutter ({spamCount ?? 0})</h3>
+              <p className="muted small" style={{ marginTop: 4 }}>
+                Memes, screenshots, receipts, and images without detected faces — originals stay untouched until trashed.
+              </p>
+            </div>
+            <div className="spam-banner__actions">
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                disabled={spamScanning}
+                onClick={handleQuickSpamScan}
+              >
+                <Icon name="search" size={16} /> {spamScanning ? 'Scanning…' : 'Scan images for spam'}
+              </button>
+              <button
+                type="button"
+                className="btn btn--dark btn--sm"
+                onClick={() => onOpenAlbum?.({ id: 'spam', title: 'Spam' })}
+              >
+                Open Spam album
+              </button>
+            </div>
+          </div>
         </>
       )}
 

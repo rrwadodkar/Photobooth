@@ -50,13 +50,17 @@ export default function UploadModal({ open, onClose, albumId, onUploaded, folder
   const previews = useMemo(() => objectUrls, [objectUrls]);
 
   const fileKey = (file) => `${file.name}:${file.size}:${file.lastModified}`;
-  const isImageFile = (file) => file.type.startsWith('image/') || /\.(jpe?g|png|webp)$/i.test(file.name);
+  const isVideoFile = (file) => file.type.startsWith('video/') || /\.(mp4|m4v|mov|webm|mkv|3gp|3g2|avi)$/i.test(file.name);
+  const isMediaFile = (file) =>
+    file.type.startsWith('image/') ||
+    /\.(jpe?g|png|webp|gif)$/i.test(file.name) ||
+    isVideoFile(file);
 
   const appendFiles = (incoming, { silentNonImage = false } = {}) => {
     const all = Array.from(incoming || []);
-    const list = all.filter(isImageFile);
+    const list = all.filter(isMediaFile);
     if (!silentNonImage && list.length !== all.length) {
-      setError('Some files were skipped because they are not images.');
+      setError('Some files were skipped because they are not supported images or videos.');
     } else {
       setError('');
     }
@@ -93,10 +97,10 @@ export default function UploadModal({ open, onClose, albumId, onUploaded, folder
     const all = Array.from(input.files || []);
     input.value = '';
     if (all.length === 0) return;
-    const images = all.filter(isImageFile);
+    const images = all.filter(isMediaFile);
     const skipped = all.length - images.length;
     if (images.length === 0) {
-      setError('No images found in that folder.');
+      setError('No supported images or videos found in that folder.');
       return;
     }
     const existing = new Set(files.map(fileKey));
@@ -152,7 +156,17 @@ export default function UploadModal({ open, onClose, albumId, onUploaded, folder
         pct: Math.round((i / files.length) * 100),
       });
       try {
-        await uploadPhoto(targetAlbum, files[i]);
+        await uploadPhoto(targetAlbum, files[i], {
+          onProgress: (filePct) => {
+            const overall = Math.round(((i + filePct / 100) / files.length) * 100);
+            setProgress({
+              done: i,
+              total: files.length,
+              label: `Uploading ${i + 1} of ${files.length}: ${files[i].name} (${filePct}%)`,
+              pct: overall,
+            });
+          },
+        });
         succeeded += 1;
       } catch (err) {
         if (err?.status === 409) {
@@ -237,7 +251,18 @@ export default function UploadModal({ open, onClose, albumId, onUploaded, folder
             <div className="previews" aria-label="Selected photos">
             {files.slice(0, 24).map((file, index) => (
               <div key={`${file.name}-${file.size}-${index}`} style={{ position: 'relative' }}>
-                {previews[index] ? <img src={previews[index]} alt={file.name} /> : null}
+                {isVideoFile(file) ? (
+                  previews[index] ? (
+                    <video src={previews[index]} muted playsInline preload="metadata" style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 10 }} />
+                  ) : null
+                ) : (
+                  previews[index] ? <img src={previews[index]} alt={file.name} /> : null
+                )}
+                {isVideoFile(file) ? (
+                  <span style={{ position: 'absolute', bottom: 4, left: 4, background: 'rgba(0,0,0,.72)', color: '#fff', fontSize: 10, fontWeight: 600, padding: '2px 5px', borderRadius: 4 }}>
+                    VIDEO
+                  </span>
+                ) : null}
                 <button
                   type="button"
                   className="round-btn"

@@ -37,9 +37,50 @@ type Photo struct {
 	Metadata   map[string]interface{} `json:"metadata"`
 	Status     string                 `json:"status"` // "pending", "processing", "completed", "failed"
 	IsFavorite bool                   `json:"is_favorite"`
+	SpamStatus string                 `json:"spam_status,omitempty"` // "", "spam", "not_spam"
+	SpamReason string                 `json:"spam_reason,omitempty"` // e.g. "no_faces", "meme", "screenshot"
 	DeletedAt  *time.Time             `json:"deleted_at,omitempty"`
 	CreatedAt  time.Time              `json:"created_at"`
 	UpdatedAt  time.Time              `json:"updated_at"`
+}
+
+// SpamScanRow holds aggregated signals used to classify a photo into or out of Spam.
+type SpamScanRow struct {
+	Photo       *Photo
+	FaceScanned bool
+	FaceCount   int
+	TagCount    int
+}
+
+// UploadSession tracks a resumable chunked upload (used for large videos and mobile sync).
+type UploadSession struct {
+	ID             uuid.UUID `json:"upload_id"`
+	UserID         uuid.UUID `json:"user_id"`
+	AlbumID        uuid.UUID `json:"album_id"`
+	Filename       string    `json:"filename"`
+	ContentType    string    `json:"content_type,omitempty"`
+	TotalSize      int64     `json:"total_size"`
+	UploadedBytes  int64     `json:"uploaded_bytes"`
+	ExpectedSHA256 string    `json:"expected_sha256,omitempty"`
+	TempPath       string    `json:"-"`
+	Status         string    `json:"status"` // "uploading", "completed"
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// Trip links a user-chosen date range to an automatically populated album.
+type Trip struct {
+	ID           uuid.UUID  `json:"id"`
+	UserID       uuid.UUID  `json:"user_id"`
+	Title        string     `json:"title"`
+	Description  string     `json:"description"`
+	StartDate    string     `json:"start_date"`
+	EndDate      string     `json:"end_date"`
+	AlbumID      *uuid.UUID `json:"album_id,omitempty"`
+	PhotoCount   int        `json:"photo_count"`
+	CoverPhotoID *uuid.UUID `json:"cover_photo_id,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 type AuthRequest struct {

@@ -33,6 +33,21 @@ type Repository interface {
 	ListPhotosNeedingFaceScan(ctx context.Context, limit int) ([]*domain.Photo, error)
 	MarkPhotoFaceScanned(ctx context.Context, photoID uuid.UUID) error
 	ListUsersWithFaceMatchBacklog(ctx context.Context) ([]uuid.UUID, error)
+	ListSpamPhotos(ctx context.Context, userID uuid.UUID) ([]*domain.Photo, error)
+	UpdatePhotoSpamStatus(ctx context.Context, userID uuid.UUID, photoIDs []uuid.UUID, status, reason string) (int, error)
+	ScanSpamCandidates(ctx context.Context, userID uuid.UUID) ([]domain.SpamScanRow, error)
+	ListUsersWithPhotos(ctx context.Context) ([]uuid.UUID, error)
+
+	CreateUploadSession(ctx context.Context, sess *domain.UploadSession) error
+	GetUploadSession(ctx context.Context, id, userID uuid.UUID) (*domain.UploadSession, error)
+	UpdateUploadSessionProgress(ctx context.Context, id, userID uuid.UUID, uploadedBytes int64, status string) error
+	DeleteUploadSession(ctx context.Context, id, userID uuid.UUID) error
+
+	CreateTrip(ctx context.Context, trip *domain.Trip) error
+	ListTrips(ctx context.Context, userID uuid.UUID) ([]*domain.Trip, error)
+	GetTrip(ctx context.Context, id, userID uuid.UUID) (*domain.Trip, error)
+	UpdateTripAlbum(ctx context.Context, id, userID uuid.UUID, albumID *uuid.UUID) error
+	DeleteTrip(ctx context.Context, id, userID uuid.UUID) error
 
 	CreatePerson(ctx context.Context, person *domain.Person) error
 	GetPerson(ctx context.Context, id, userID uuid.UUID) (*domain.Person, error)

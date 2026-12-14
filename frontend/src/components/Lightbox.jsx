@@ -425,6 +425,7 @@ export default function Lightbox({
   ].filter(([, value]) => Boolean(value));
 
   const imageSrc = authPhotoUrl(photo);
+  const isVideo = photo?.metadata?.media_type === 'video' || String(photo?.metadata?.content_type || '').toLowerCase().startsWith('video/');
 
   const viewerNode = (
     <div className="viewer" role="dialog" aria-modal="true" aria-label={`Photo viewer: ${title}`} ref={viewerRef}>
@@ -435,7 +436,7 @@ export default function Lightbox({
           </button>
           <span className="viewer__counter">{safeIndex + 1} / {items.length}</span>
           <div className="viewer__top-right">
-            {facesForBoxes.length > 0 ? (
+            {!isVideo && facesForBoxes.length > 0 ? (
               <button
                 type="button"
                 className="viewer__faces-toggle"
@@ -448,17 +449,19 @@ export default function Lightbox({
                 <span>Faces ({facesForBoxes.length})</span>
               </button>
             ) : null}
-            <button
-              id="viewer-edit-photo-btn"
-              type="button"
-              className="viewer__edit-btn"
-              onClick={() => setStudioOpen(true)}
-              aria-label="Edit photo in studio"
-              title="Open Photoshop-style Photo Studio"
-            >
-              <Icon name="sparkle" size={17} />
-              <span>Edit photo</span>
-            </button>
+            {!isVideo ? (
+              <button
+                id="viewer-edit-photo-btn"
+                type="button"
+                className="viewer__edit-btn"
+                onClick={() => setStudioOpen(true)}
+                aria-label="Edit photo in studio"
+                title="Open Photoshop-style Photo Studio"
+              >
+                <Icon name="sparkle" size={17} />
+                <span>Edit photo</span>
+              </button>
+            ) : null}
             <button
               type="button"
               className="viewer__like"
@@ -505,13 +508,25 @@ export default function Lightbox({
         </div>
 
         <div className="viewer__frame">
-          <img
-            className="viewer__img"
-            src={imageSrc}
-            alt={title}
-            draggable="false"
-          />
-          {showFaceBoxes && facesForBoxes.map((face) => {
+          {isVideo ? (
+            <video
+              key={photo.id}
+              className="viewer__img"
+              src={imageSrc}
+              controls
+              playsInline
+              preload="metadata"
+              style={{ maxHeight: '100%', maxWidth: '100%' }}
+            />
+          ) : (
+            <img
+              className="viewer__img"
+              src={imageSrc}
+              alt={title}
+              draggable="false"
+            />
+          )}
+          {!isVideo && showFaceBoxes && facesForBoxes.map((face) => {
             const left = `${Math.max(0, Math.min(1, Number(face.x) || 0)) * 100}%`;
             const top = `${Math.max(0, Math.min(1, Number(face.y) || 0)) * 100}%`;
             const width = `${Math.max(0.02, Math.min(1, Number(face.w) || 0)) * 100}%`;

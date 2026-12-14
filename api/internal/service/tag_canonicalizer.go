@@ -145,6 +145,20 @@ var canonicalExactTags = map[string]string{
 	"candles":     "decor",
 	"flowers":     "decor",
 	"floral":      "decor",
+
+	"meme":           "meme",
+	"memes":          "meme",
+	"comic":          "meme",
+	"cartoon":        "meme",
+	"screenshot":     "screenshot",
+	"screen shot":    "screenshot",
+	"screen capture": "screenshot",
+	"receipt":        "receipt",
+	"invoice":        "receipt",
+	"document":       "document",
+	"flyer":          "document",
+	"whiteboard":     "document",
+	"qr code":        "document",
 }
 
 // noisyAITags are generic camera/lighting filler terms that add clutter without meaning.

@@ -8,8 +8,12 @@ import {
   deleteAlbum,
   downloadPhotosZip,
   fetchPhotos,
+  getSpamAlbum,
+  markNotSpam,
+  moveSpamToTrash,
   photoUrl,
   revokeAlbumShare,
+  scanSpamAlbum,
   updateAlbum,
 } from '../lib/api';
 import MomentCard from '../components/MomentCard';
@@ -39,7 +43,15 @@ const titleOf = (photo, albumTitle) =>
 export default function AlbumDetail({ albumId, onBack, onOpenPhoto, onUploaded, onOpenAlbum }) {
   const lib = useLibrary();
   const { showToast } = useToast();
-  const album = (lib.albums ?? []).find((item) => item.id === albumId);
+  const isSpam = albumId === 'spam';
+  const [spamAlbum, setSpamAlbum] = useState({
+    id: 'spam',
+    title: 'Spam',
+    description: 'Memes, screenshots, receipts, and images with no detected faces. Original albums remain untouched until moved to Trash.',
+    virtual: true,
+  });
+  const [spamBusy, setSpamBusy] = useState(false);
+  const album = isSpam ? spamAlbum : (lib.albums ?? []).find((item) => item.id === albumId);
   const otherAlbums = (lib.albums ?? []).filter((item) => item.id !== albumId);
   const [photos, setPhotos] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -68,15 +80,72 @@ export default function AlbumDetail({ albumId, onBack, onOpenPhoto, onUploaded, 
     setLoading(true);
     setError('');
     try {
-      const data = await fetchPhotos(albumId);
-      setPhotos(Array.isArray(data) ? data : []);
+      if (isSpam) {
+        const res = await getSpamAlbum();
+        if (res?.album) setSpamAlbum(res.album);
+        setPhotos(Array.isArray(res?.photos) ? res.photos : []);
+      } else {
+        const data = await fetchPhotos(albumId);
+        setPhotos(Array.isArray(data) ? data : []);
+      }
     } catch (err) {
       setError(err?.message || 'Could not load this album.');
       setPhotos([]);
     } finally {
       setLoading(false);
     }
-  }, [albumId]);
+  }, [albumId, isSpam]);
+
+  const handleSpamScan = async () => {
+    if (spamBusy) return;
+    setSpamBusy(true);
+    try {
+      const res = await scanSpamAlbum();
+      setPhotos(Array.isArray(res?.photos) ? res.photos : []);
+      const s = res?.summary;
+      if (s) {
+        const pendingNote = s.unscanned_faces > 0 ? ` (${s.unscanned_faces} still awaiting face scan)` : '';
+        showToast(`Scanned ${s.scanned} images · ${s.spam_count} in Spam${pendingNote}`);
+      }
+    } catch (err) {
+      showToast(err?.message || 'Spam scan failed', 'error');
+    } finally {
+      setSpamBusy(false);
+    }
+  };
+
+  const handleMarkNotSpam = async (ids) => {
+    if (!ids?.length || batchBusy) return;
+    setBatchBusy(true);
+    try {
+      await markNotSpam(ids);
+      showToast(`Marked ${ids.length} ${ids.length === 1 ? 'item' : 'items'} as not spam`);
+      setSelectedIds([]);
+      setSelectMode(false);
+      await load();
+    } catch (err) {
+      showToast(err?.message || 'Failed to update spam status', 'error');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleSpamTrash = async (ids = []) => {
+    if (batchBusy) return;
+    setBatchBusy(true);
+    try {
+      const res = await moveSpamToTrash(ids);
+      showToast(`Moved ${res?.trashed ?? 0} item(s) to Trash`);
+      setSelectedIds([]);
+      setSelectMode(false);
+      await load();
+      lib.refresh?.().catch(() => {});
+    } catch (err) {
+      showToast(err?.message || 'Failed to move items to Trash', 'error');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
 
   useEffect(() => {
     setSelectMode(false);
@@ -293,10 +362,12 @@ export default function AlbumDetail({ albumId, onBack, onOpenPhoto, onUploaded, 
               <Icon name="check" size={16} /> {selectMode ? 'Done' : 'Select'}
             </button>
           ) : null}
-          <button type="button" className="btn btn--ghost btn--sm" onClick={openEditAlbum}>
-            Edit
-          </button>
-          {photos.length >= 2 ? (
+          {!isSpam ? (
+            <button type="button" className="btn btn--ghost btn--sm" onClick={openEditAlbum}>
+              Edit
+            </button>
+          ) : null}
+          {!isSpam && photos.length >= 2 ? (
             <button
               type="button"
               className="btn btn--ghost btn--sm"
@@ -318,20 +389,46 @@ export default function AlbumDetail({ albumId, onBack, onOpenPhoto, onUploaded, 
               <Icon name="video" size={16} /> Make video
             </button>
           ) : null}
-          <button type="button" className="btn btn--ghost btn--sm" onClick={openShareModal}>
-            <Icon name="share" size={16} /> Share
-          </button>
-          <button type="button" className="btn btn--ghost" onClick={() => setUploadOpen(true)}>
-            <Icon name="upload" size={18} /> Add photos
-          </button>
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
-            onClick={() => setDeleteAlbumOpen(true)}
-            style={{ color: 'var(--red)' }}
-          >
-            <Icon name="trash" size={16} /> Delete album
-          </button>
+          {isSpam ? (
+            <>
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                disabled={spamBusy}
+                onClick={handleSpamScan}
+              >
+                <Icon name="search" size={16} /> {spamBusy ? 'Scanning…' : 'Scan images for spam'}
+              </button>
+              {photos.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  disabled={batchBusy}
+                  onClick={() => handleSpamTrash([])}
+                  style={{ color: 'var(--red)' }}
+                >
+                  <Icon name="trash" size={16} /> Move all to Trash
+                </button>
+              ) : null}
+            </>
+          ) : (
+            <>
+              <button type="button" className="btn btn--ghost btn--sm" onClick={openShareModal}>
+                <Icon name="share" size={16} /> Share
+              </button>
+              <button type="button" className="btn btn--ghost" onClick={() => setUploadOpen(true)}>
+                <Icon name="upload" size={18} /> Add photos
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                onClick={() => setDeleteAlbumOpen(true)}
+                style={{ color: 'var(--red)' }}
+              >
+                <Icon name="trash" size={16} /> Delete album
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -345,6 +442,16 @@ export default function AlbumDetail({ albumId, onBack, onOpenPhoto, onUploaded, 
           >
             {selectedIds.length === items.length ? 'Clear' : 'Select all'}
           </button>
+          {isSpam ? (
+            <button
+              type="button"
+              className="btn btn--dark btn--sm"
+              disabled={selectedIds.length === 0 || batchBusy}
+              onClick={() => handleMarkNotSpam(selectedIds)}
+            >
+              <Icon name="check" size={15} /> Not spam
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn btn--ghost btn--sm"
@@ -361,7 +468,7 @@ export default function AlbumDetail({ albumId, onBack, onOpenPhoto, onUploaded, 
           >
             <Icon name="download" size={15} /> ZIP
           </button>
-          {otherAlbums.length > 0 ? (
+          {!isSpam && otherAlbums.length > 0 ? (
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <select
                 className="input"
@@ -390,7 +497,7 @@ export default function AlbumDetail({ albumId, onBack, onOpenPhoto, onUploaded, 
             className="btn btn--ghost btn--sm"
             style={{ color: 'var(--red)' }}
             disabled={selectedIds.length === 0 || batchBusy}
-            onClick={() => runBatch('delete')}
+            onClick={() => (isSpam ? handleSpamTrash(selectedIds) : runBatch('delete'))}
           >
             <Icon name="trash" size={15} /> Trash
           </button>
@@ -407,9 +514,21 @@ export default function AlbumDetail({ albumId, onBack, onOpenPhoto, onUploaded, 
       {photos.length === 0 ? (
         <EmptyState
           icon="image"
-          title="This album is still empty"
-          description="Add photos from your device to start filling it in."
-          action={<button type="button" className="btn btn--dark btn--sm" onClick={() => setUploadOpen(true)}>Add photos</button>}
+          title={isSpam ? 'No spam images found' : 'This album is still empty'}
+          description={
+            isSpam
+              ? 'Scan your library to find memes, screenshots, receipts, and photos with no detected faces.'
+              : 'Add photos from your device to start filling it in.'
+          }
+          action={
+            isSpam ? (
+              <button type="button" className="btn btn--dark btn--sm" disabled={spamBusy} onClick={handleSpamScan}>
+                {spamBusy ? 'Scanning…' : 'Scan images for spam'}
+              </button>
+            ) : (
+              <button type="button" className="btn btn--dark btn--sm" onClick={() => setUploadOpen(true)}>Add photos</button>
+            )
+          }
         />
       ) : (
         <div className="masonry">
@@ -420,6 +539,7 @@ export default function AlbumDetail({ albumId, onBack, onOpenPhoto, onUploaded, 
               index={index}
               selectable={selectMode}
               selected={selectedIds.includes(photo.id)}
+              showSpamBadge={isSpam}
               onToggleSelect={toggleSelect}
               onOpen={(item, itemIndex) => {
                 if (onOpenPhoto) onOpenPhoto(item, items, itemIndex);

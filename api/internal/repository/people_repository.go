@@ -217,7 +217,7 @@ func (p *PostgresRepository) DeletePhotoTag(ctx context.Context, id, userID uuid
 // ListPhotosByPerson returns every active photo the given person is tagged in, across
 // all of the user's albums (the "identified in all albums" view).
 func (p *PostgresRepository) ListPhotosByPerson(ctx context.Context, personID, userID uuid.UUID) ([]*domain.Photo, error) {
-	const q = `SELECT DISTINCT ph.id, ph.user_id, ph.album_id, ph.file_path, COALESCE(ph.file_hash, ''), ph.metadata, ph.status, ph.is_favorite, ph.deleted_at, ph.created_at, ph.updated_at
+	const q = `SELECT DISTINCT ph.id, ph.user_id, ph.album_id, ph.file_path, COALESCE(ph.file_hash, ''), ph.metadata, ph.status, ph.is_favorite, COALESCE(ph.spam_status, ''), COALESCE(ph.spam_reason, ''), ph.deleted_at, ph.created_at, ph.updated_at
 	           FROM photo_tags t
 	           JOIN photos ph ON ph.id = t.photo_id
 	           WHERE t.person_id = $1 AND t.user_id = $2 AND ph.deleted_at IS NULL

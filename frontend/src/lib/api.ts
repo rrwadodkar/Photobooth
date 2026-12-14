@@ -105,9 +105,19 @@ export interface Photo {
   metadata: Record<string, any>;
   status?: string;
   is_favorite?: boolean;
+  spam_status?: string;
+  spam_reason?: string;
   deleted_at?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface SpamScanSummary {
+  scanned: number;
+  spam_count: number;
+  newly_flagged: number;
+  cleared: number;
+  unscanned_faces: number;
 }
 
 /** Fetch all albums from the API. */
@@ -191,33 +201,127 @@ export async function fetchAllPhotos(): Promise<Photo[]> {
   return data.photos ?? [];
 }
 
-/** Upload an image file into an album (multipart/form-data). */
-export async function uploadPhoto(albumId: string, file: File): Promise<{ id: string; url: string }> {
+const CHUNKED_UPLOAD_THRESHOLD = 16 * 1024 * 1024; // 16 MB
+const DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MB
+
+async function parseErrorResponse(response: Response): Promise<never> {
+  const body = await response.text();
+  let message = `API error ${response.status}`;
+  try {
+    const parsed = JSON.parse(body);
+    message = parsed.error || parsed.message || message;
+  } catch { /* ignore */ }
+  if (response.status === 401) {
+    try {
+      localStorage.removeItem('photobooth_token');
+    } catch {
+      // ignore
+    }
+  }
+  throw new ApiError(response.status, message, body);
+}
+
+/** Upload a photo or video file into an album. Files larger than 16 MB use resumable chunked uploads automatically. */
+export async function uploadPhoto(
+  albumId: string,
+  file: File,
+  options?: { onProgress?: (pct: number) => void },
+): Promise<{ id: string; url: string }> {
   const token = getToken();
-  const form = new FormData();
-  form.append('file', file);
-  const response = await fetch(`${API_BASE}/albums/${albumId}/photos`, {
+  if (file.size <= CHUNKED_UPLOAD_THRESHOLD) {
+    const form = new FormData();
+    form.append('file', file);
+    const response = await fetch(`${API_BASE}/albums/${albumId}/photos`, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body: form,
+    });
+    if (!response.ok) return parseErrorResponse(response);
+    options?.onProgress?.(100);
+    return response.json();
+  }
+
+  // Resumable chunked session for large videos / files
+  const initResp = await fetch(`${API_BASE}/uploads/sessions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({
+      album_id: albumId,
+      filename: file.name,
+      content_type: file.type || 'application/octet-stream',
+      total_size: file.size,
+    }),
+  });
+  if (!initResp.ok) return parseErrorResponse(initResp);
+  const session = await initResp.json();
+  const uploadId: string = session.upload_id;
+  const chunkSize: number = session.chunk_size || DEFAULT_CHUNK_SIZE;
+  let offset: number = session.uploaded_bytes || 0;
+
+  while (offset < file.size) {
+    const end = Math.min(offset + chunkSize, file.size);
+    const slice = file.slice(offset, end);
+    let attempts = 0;
+    while (true) {
+      attempts += 1;
+      const chunkResp = await fetch(`${API_BASE}/uploads/sessions/${uploadId}?offset=${offset}`, {
+        method: 'PATCH',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: slice,
+      });
+      if (chunkResp.status === 409) {
+        const conflict = await chunkResp.json().catch(() => ({}));
+        if (typeof conflict.uploaded_bytes === 'number') {
+          offset = conflict.uploaded_bytes;
+          break;
+        }
+      }
+      if (chunkResp.ok) {
+        const updated = await chunkResp.json().catch(() => ({ uploaded_bytes: end }));
+        offset = typeof updated.uploaded_bytes === 'number' ? updated.uploaded_bytes : end;
+        options?.onProgress?.(Math.min(99, Math.round((offset / file.size) * 100)));
+        break;
+      }
+      if (attempts >= 3) {
+        return parseErrorResponse(chunkResp);
+      }
+      await new Promise((r) => setTimeout(r, 500 * attempts));
+    }
+  }
+
+  const completeResp = await fetch(`${API_BASE}/uploads/sessions/${uploadId}/complete`, {
     method: 'POST',
     headers: token ? { Authorization: `Bearer ${token}` } : {},
-    body: form, // do NOT set Content-Type; the browser sets the multipart boundary
   });
-  if (!response.ok) {
-    const body = await response.text();
-    let message = `API error ${response.status}`;
-    try {
-      const parsed = JSON.parse(body);
-      message = parsed.error || parsed.message || message;
-    } catch { /* ignore */ }
-    if (response.status === 401) {
-      try {
-        localStorage.removeItem('photobooth_token');
-      } catch {
-        // ignore
-      }
-    }
-    throw new ApiError(response.status, message, body);
-  }
-  return response.json();
+  if (!completeResp.ok) return parseErrorResponse(completeResp);
+  options?.onProgress?.(100);
+  return completeResp.json();
+}
+
+/** Smart Spam album endpoints */
+export async function getSpamAlbum(): Promise<{ album: Album & { virtual?: boolean; count?: number }; photos: Photo[] }> {
+  return request('/albums/spam');
+}
+
+export async function scanSpamAlbum(): Promise<{ summary: SpamScanSummary; photos: Photo[] }> {
+  return request('/albums/spam/scan', { method: 'POST' });
+}
+
+export async function markNotSpam(photoIds: string[]): Promise<{ updated: number }> {
+  return request('/albums/spam/not-spam', {
+    method: 'POST',
+    body: JSON.stringify({ photo_ids: photoIds }),
+  });
+}
+
+export async function moveSpamToTrash(photoIds: string[] = []): Promise<{ trashed: number }> {
+  return request('/albums/spam/trash', {
+    method: 'POST',
+    body: JSON.stringify({ photo_ids: photoIds }),
+  });
 }
 
 /** Upload files one at a time into an album, then return the album's photos.
@@ -959,6 +1063,147 @@ export async function removeFamilyFromGroup(groupId: string, familyId: string): 
   return request<FamilyGroup>(`/family-groups/${groupId}/families/${familyId}`, {
     method: 'DELETE',
   });
+}
+
+export interface DuplicateItem {
+  photo_id: string;
+  album_id?: string;
+  album_title?: string;
+  filename: string;
+  file_path: string;
+  media_type: string;
+  is_favorite?: boolean;
+  created_at: string;
+  thumb_url: string;
+}
+
+export interface DuplicateGroup {
+  file_hash: string;
+  keep: DuplicateItem;
+  duplicates: DuplicateItem[];
+}
+
+export interface DuplicateScanReport {
+  total_photos_scanned: number;
+  duplicate_groups: number;
+  redundant_count: number;
+  groups: DuplicateGroup[];
+}
+
+export interface OrganizeRequest {
+  mode: 'place' | 'month' | 'place_month';
+  source_album_id?: string | null;
+  move_files?: boolean;
+  prune_empty_albums?: boolean;
+}
+
+export interface OrganizeAlbumStat {
+  album_id?: string;
+  title: string;
+  created: boolean;
+  migrated_count: number;
+}
+
+export interface OrganizeResult {
+  mode: string;
+  dry_run: boolean;
+  albums_created: number;
+  albums: OrganizeAlbumStat[];
+  photos_migrated: number;
+  files_moved: number;
+  skipped: number;
+  pruned_albums: number;
+}
+
+/** Scan active user library for exact duplicate photos/videos. */
+export async function scanDuplicates(): Promise<DuplicateScanReport> {
+  return request<DuplicateScanReport>('/photos/duplicates/scan', { method: 'POST' });
+}
+
+/** Move redundant duplicate copies (or specified IDs) to Trash, keeping one copy per group. */
+export async function trashDuplicates(photoIds: string[] = []): Promise<{ trashed: number }> {
+  return request<{ trashed: number }>('/photos/duplicates/trash', {
+    method: 'POST',
+    body: JSON.stringify({ photo_ids: photoIds }),
+  });
+}
+
+/** Preview which albums would be created and how many photos would migrate. */
+export async function previewOrganize(payload: OrganizeRequest): Promise<OrganizeResult> {
+  return request<OrganizeResult>('/albums/organize/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/** Create new albums by Place or Timeline Month and migrate photos into them. */
+export async function runOrganize(payload: OrganizeRequest): Promise<OrganizeResult> {
+  return request<OrganizeResult>('/albums/organize', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface Trip {
+  id: string;
+  user_id: string;
+  title: string;
+  description: string;
+  start_date: string;
+  end_date: string;
+  album_id?: string | null;
+  photo_count: number;
+  cover_photo_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TripRequest {
+  title?: string;
+  description?: string;
+  start_date: string;
+  end_date?: string;
+  move_files?: boolean;
+}
+
+export interface TripPreview {
+  title: string;
+  start_date: string;
+  end_date: string;
+  matching_count: number;
+}
+
+export interface TripSyncResult {
+  trip: Trip;
+  album: Album;
+  photos_migrated: number;
+  files_moved: number;
+}
+
+export async function fetchTrips(): Promise<Trip[]> {
+  return request<Trip[]>('/trips');
+}
+
+export async function previewTrip(payload: TripRequest): Promise<TripPreview> {
+  return request<TripPreview>('/trips/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function createTrip(payload: TripRequest): Promise<TripSyncResult> {
+  return request<TripSyncResult>('/trips', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function syncTrip(tripId: string): Promise<TripSyncResult> {
+  return request<TripSyncResult>(`/trips/${tripId}/sync`, { method: 'POST' });
+}
+
+export async function deleteTrip(tripId: string, deleteAlbum = false): Promise<void> {
+  await request<void>(`/trips/${tripId}${deleteAlbum ? '?delete_album=true' : ''}`, { method: 'DELETE' });
 }
 
 /** Logout, revoke active token server-side, and clear stored tokens. */

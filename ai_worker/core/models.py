@@ -72,7 +72,9 @@ class ModelManager:
             "First output a JSON block containing 3-5 short, broad key tags "
             "(1-2 words each; prefer reusable categories like celebration, tradition, wedding, "
             "family, group, portrait, traditional attire, performance, food, decor, indoor, outdoor, "
-            "travel, nature, beach, sunset, city, pet; avoid near-duplicates or camera/lighting words), "
+            "travel, nature, beach, sunset, city, pet, meme, screenshot, receipt, document; "
+            "use meme/screenshot/receipt/document whenever the image is a meme, chat/app screenshot, "
+            "receipt, scanned document, flyer, or text graphic; avoid near-duplicates or camera/lighting words), "
             "followed by a concise 1-2 sentence description of the scene. "
             'Example:\n```json\n{"tags": ["celebration", "family", "indoor"]}\n```\n'
             "A family celebrating indoors together."

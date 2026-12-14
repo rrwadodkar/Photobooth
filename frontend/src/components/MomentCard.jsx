@@ -28,8 +28,32 @@ const placeOf = (photo) => {
 const titleOf = (photo) =>
   photo?.title || photo?.name || photo?.metadata?.title || photo?.metadata?.caption || 'Moment';
 
+const isVideoMedia = (photo) => {
+  const meta = photo?.metadata || {};
+  return meta.media_type === 'video' || String(meta.content_type || '').toLowerCase().startsWith('video/');
+};
+
+const formatDuration = (sec) => {
+  const s = Math.round(Number(sec) || 0);
+  if (s <= 0) return 'Video';
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+};
+
+const spamReasonLabel = (reason) => {
+  switch (reason) {
+    case 'meme': return 'Meme';
+    case 'screenshot': return 'Screenshot';
+    case 'receipt': return 'Receipt';
+    case 'document': return 'Document';
+    case 'no_faces': return 'No faces';
+    default: return '';
+  }
+};
+
 /**
- * MomentCard — masonry photo tile with thumbnail loading, favorite badge, and optional selection mode.
+ * MomentCard — masonry photo/video tile with thumbnail loading, video/spam/favorite badges, and selection mode.
  */
 export default function MomentCard({
   photo,
@@ -39,6 +63,7 @@ export default function MomentCard({
   selectable = false,
   selected = false,
   onToggleSelect,
+  showSpamBadge = false,
 }) {
   if (!photo) return null;
   const src = photo.thumb_url || (photo.id ? photoUrl(photo.id, 'thumb') : '') || photo.url || photo.src || '';
@@ -47,6 +72,8 @@ export default function MomentCard({
   const date = dateOf(photo);
   const meta = [place, date].filter(Boolean).join(' · ');
   const ratio = ratioOf(photo);
+  const isVideo = isVideoMedia(photo);
+  const spamLabel = showSpamBadge ? spamReasonLabel(photo.spam_reason) : '';
 
   const handleClick = (event) => {
     event.preventDefault();
@@ -71,9 +98,18 @@ export default function MomentCard({
         <img src={src} alt={title} loading="lazy" />
       ) : (
         <span className="moment__placeholder" aria-hidden="true">
-          <Icon name="image" size={24} />
+          <Icon name={isVideo ? 'video' : 'image'} size={24} />
         </span>
       )}
+      {isVideo ? (
+        <span className="moment__video-badge" aria-label="Video">
+          <Icon name="video" size={11} />
+          <span>{formatDuration(photo?.metadata?.duration)}</span>
+        </span>
+      ) : null}
+      {spamLabel ? (
+        <span className="moment__spam-badge">{spamLabel}</span>
+      ) : null}
       {photo.is_favorite ? (
         <span className="moment__fav" aria-label="Favorite" title="Favorite">
           <Icon name="heartFill" size={14} />

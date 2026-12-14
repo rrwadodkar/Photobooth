@@ -82,9 +82,30 @@ func (s *PhotoTagService) ProcessMetadata(ctx context.Context, photoID uuid.UUID
 		return fmt.Errorf("resolve photo path: %w", err)
 	}
 
-	// 1. AI Tag Generation
-	if s.aiClient != nil {
-		tags, desc, err := s.fetchTags(ctx, photo.UserID, filePath)
+	// 1. AI Tag Generation (for videos, analyze the lightweight thumbnail frame — never read raw video bytes into RAM)
+	aiImagePath := filePath
+	isVid := storage.IsVideoExt(filePath)
+	if !isVid && photo.Metadata != nil {
+		if mt, _ := photo.Metadata["media_type"].(string); strings.EqualFold(mt, "video") {
+			isVid = true
+		} else if ct, _ := photo.Metadata["content_type"].(string); strings.HasPrefix(strings.ToLower(ct), "video/") {
+			isVid = true
+		}
+	}
+	if isVid {
+		photo.Metadata["media_type"] = "video"
+		if s.fs != nil {
+			if thumb, terr := s.fs.EnsureThumbnail(photo.ID, filePath); terr == nil {
+				aiImagePath = thumb
+			} else {
+				aiImagePath = ""
+			}
+		} else {
+			aiImagePath = ""
+		}
+	}
+	if s.aiClient != nil && aiImagePath != "" {
+		tags, desc, err := s.fetchTags(ctx, photo.UserID, aiImagePath)
 		if err == nil {
 			photo.Metadata["tags"] = tags
 			photo.Metadata["description"] = desc
@@ -93,10 +114,26 @@ func (s *PhotoTagService) ProcessMetadata(ctx context.Context, photoID uuid.UUID
 			log.Printf("Error fetching tags for %s: %v", filePath, err)
 			photo.Status = "failed"
 		}
+	} else if isVid {
+		photo.Status = "completed"
 	}
 
-	// 2. EXIF Metadata + Dimensions Extraction
-	if pm, err := exif.ExtractMetadata(filePath); err == nil && pm != nil {
+	// 2. EXIF / Video Metadata + Dimensions Extraction
+	if isVid {
+		if vm, verr := exif.ExtractVideoMetadata(filePath); verr == nil && vm != nil {
+			applyPhotoMeta(photo.Metadata, &vm.PhotoMeta)
+			if vm.DurationSeconds > 0 {
+				photo.Metadata["duration"] = vm.DurationSeconds
+			}
+			if vm.GPS != nil {
+				if address, gerr := geocode.ReverseGeocode(ctx, vm.GPS.Lat, vm.GPS.Lng); gerr == nil {
+					if meta, ok := photo.Metadata["location"].(map[string]interface{}); ok {
+						meta["address"] = address
+					}
+				}
+			}
+		}
+	} else if pm, err := exif.ExtractMetadata(filePath); err == nil && pm != nil {
 		applyPhotoMeta(photo.Metadata, pm)
 		if pm.GPS != nil {
 			address, err := geocode.ReverseGeocode(ctx, pm.GPS.Lat, pm.GPS.Lng)

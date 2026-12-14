@@ -9,12 +9,12 @@ import Icon from './Icon';
  */
 export default function Dropzone({
   onFiles,
-  accept = 'image/*',
+  accept = 'image/*,video/*,.mkv,.avi,.mov,.3gp',
   multiple = true,
   maxFiles,
   disabled = false,
   className = '',
-  label = 'Drop photos here',
+  label = 'Drop photos or videos here',
   hint = 'or browse from your computer',
   onExceeded,
   children,
@@ -30,7 +30,9 @@ export default function Dropzone({
     const files = Array.from(fileList || []);
     if (files.length === 0) return;
 
-    const accepted = accept === 'image/*' ? files.filter((file) => file.type.startsWith('image/')) : files;
+    const accepted = accept === 'image/*'
+      ? files.filter((file) => file.type.startsWith('image/'))
+      : files;
     const selected = maxFiles ? accepted.slice(0, maxFiles) : accepted;
 
     if (maxFiles && accepted.length > maxFiles) {

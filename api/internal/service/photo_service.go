@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -25,8 +28,14 @@ import (
 // ErrDuplicatePhoto is returned when an upload's SHA-256 matches an existing active photo.
 var ErrDuplicatePhoto = errors.New("duplicate photo already exists")
 
-// ErrUnsupportedImageType is returned when an uploaded payload does not match an allowlisted raster image signature.
-var ErrUnsupportedImageType = errors.New("unsupported image format: only JPEG, PNG, WebP, and GIF images are allowed")
+// ErrUnsupportedImageType is returned when an uploaded payload does not match an allowlisted image or video signature.
+var ErrUnsupportedImageType = errors.New("unsupported media format: only JPEG, PNG, WebP, GIF images and MP4, MOV, WebM, MKV, 3GP, AVI videos are allowed")
+
+// ErrChunkOffsetMismatch is returned when an upload chunk arrives out of sequence.
+var ErrChunkOffsetMismatch = errors.New("chunk offset mismatch")
+
+// ErrUploadSessionNotFound is returned when a chunked upload session does not exist.
+var ErrUploadSessionNotFound = errors.New("upload session not found")
 
 var allowedRasterImageMIMEs = map[string]bool{
 	"image/jpeg": true,
@@ -35,9 +44,35 @@ var allowedRasterImageMIMEs = map[string]bool{
 	"image/gif":  true,
 }
 
-// sniffSafeImageContentType reads up to 512 bytes to verify the binary signature
-// belongs to a safe raster image format and returns a reassembled reader.
+var allowedVideoMIMEs = map[string]bool{
+	"video/mp4":        true,
+	"video/quicktime":  true,
+	"video/webm":       true,
+	"video/x-matroska": true,
+	"video/3gpp":       true,
+	"video/x-msvideo":  true,
+}
+
+// IsVideoMIME reports whether ct is a supported video MIME type.
+func IsVideoMIME(ct string) bool {
+	return allowedVideoMIMEs[strings.ToLower(strings.TrimSpace(ct))]
+}
+
+// sniffSafeImageContentType validates image headers only (used by image-only flows like Photo Editor).
 func sniffSafeImageContentType(r io.Reader) (string, io.Reader, error) {
+	detected, reassembled, err := sniffSafeMediaContentType(r, "")
+	if err != nil {
+		return "", nil, err
+	}
+	if !allowedRasterImageMIMEs[detected] {
+		return "", nil, ErrUnsupportedImageType
+	}
+	return detected, reassembled, nil
+}
+
+// sniffSafeMediaContentType reads up to 512 bytes to verify the binary signature
+// belongs to a safe raster image or video format and returns a reassembled reader.
+func sniffSafeMediaContentType(r io.Reader, origFilename string) (string, io.Reader, error) {
 	head := make([]byte, 512)
 	n, err := io.ReadFull(r, head)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -47,14 +82,46 @@ func sniffSafeImageContentType(r io.Reader) (string, io.Reader, error) {
 	if len(head) == 0 {
 		return "", nil, ErrUnsupportedImageType
 	}
-	detected := http.DetectContentType(head)
-	if len(head) >= 12 && string(head[:4]) == "RIFF" && string(head[8:12]) == "WEBP" {
-		detected = "image/webp"
-	}
-	if !allowedRasterImageMIMEs[detected] {
+	detected := detectSafeMediaMIME(head, origFilename)
+	if !allowedRasterImageMIMEs[detected] && !allowedVideoMIMEs[detected] {
 		return "", nil, ErrUnsupportedImageType
 	}
 	return detected, io.MultiReader(bytes.NewReader(head), r), nil
+}
+
+func detectSafeMediaMIME(head []byte, origFilename string) string {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(origFilename)))
+	if len(head) >= 12 && string(head[:4]) == "RIFF" && string(head[8:12]) == "WEBP" {
+		return "image/webp"
+	}
+	if len(head) >= 12 && string(head[:4]) == "RIFF" && string(head[8:12]) == "AVI " {
+		return "video/x-msvideo"
+	}
+	// ISO Base Media File Format: [size(4)][ftyp(4)][major_brand(4)]
+	if len(head) >= 12 && string(head[4:8]) == "ftyp" {
+		brand := strings.ToLower(string(head[8:12]))
+		switch {
+		case strings.HasPrefix(brand, "qt") || ext == ".mov":
+			return "video/quicktime"
+		case strings.HasPrefix(brand, "3g"):
+			return "video/3gpp"
+		default:
+			return "video/mp4"
+		}
+	}
+	// EBML header (WebM / Matroska MKV)
+	if len(head) >= 4 && head[0] == 0x1A && head[1] == 0x45 && head[2] == 0xDF && head[3] == 0xA3 {
+		lower := strings.ToLower(string(head))
+		if strings.Contains(lower, "webm") || ext == ".webm" {
+			return "video/webm"
+		}
+		return "video/x-matroska"
+	}
+	detected := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(head), ";")[0]))
+	if allowedRasterImageMIMEs[detected] || allowedVideoMIMEs[detected] {
+		return detected
+	}
+	return detected
 }
 
 type hashLockEntry struct {
@@ -111,6 +178,18 @@ func extFromMIME(mime string) string {
 		return ".webp"
 	case "image/gif":
 		return ".gif"
+	case "video/mp4":
+		return ".mp4"
+	case "video/quicktime":
+		return ".mov"
+	case "video/webm":
+		return ".webm"
+	case "video/x-matroska":
+		return ".mkv"
+	case "video/3gpp":
+		return ".3gp"
+	case "video/x-msvideo":
+		return ".avi"
 	default:
 		return ".jpg"
 	}
@@ -127,20 +206,21 @@ func (s *PhotoService) albumFolderName(ctx context.Context, albumID uuid.UUID) s
 	return alb.Title
 }
 
-// UploadPhoto saves the image bytes to disk, deduplicates by SHA-256, extracts
-// initial dimensions/EXIF, and persists the metadata row.
+// UploadPhoto saves the media bytes (image or video) to disk, deduplicates by SHA-256,
+// extracts initial dimensions/EXIF/video metadata, and persists the database row.
 func (s *PhotoService) UploadPhoto(ctx context.Context, userID, albumID uuid.UUID, content io.Reader, contentType string, origFilename ...string) (*domain.Photo, error) {
-	safeType, safeReader, err := sniffSafeImageContentType(content)
+	origName := ""
+	if len(origFilename) > 0 {
+		origName = origFilename[0]
+	}
+	safeType, safeReader, err := sniffSafeMediaContentType(content, origName)
 	if err != nil {
 		return nil, err
 	}
 
 	photoID := uuid.New()
 	now := time.Now()
-	origName := ""
-	if len(origFilename) > 0 {
-		origName = origFilename[0]
-	}
+	isVid := IsVideoMIME(safeType)
 
 	albumTitle := s.albumFolderName(ctx, albumID)
 	filePath, fileHash, releaseFile, err := s.fs.SaveNamedPhotoWithHashTracked(albumTitle, origName, extFromMIME(safeType), photoID, safeReader)
@@ -157,7 +237,15 @@ func (s *PhotoService) UploadPhoto(ctx context.Context, userID, albumID uuid.UUI
 	}
 
 	meta := map[string]interface{}{"content_type": safeType}
-	if pm, err := exif.ExtractMetadata(filePath); err == nil && pm != nil {
+	if isVid {
+		meta["media_type"] = "video"
+		if vm, verr := exif.ExtractVideoMetadata(filePath); verr == nil && vm != nil {
+			applyPhotoMeta(meta, &vm.PhotoMeta)
+			if vm.DurationSeconds > 0 {
+				meta["duration"] = vm.DurationSeconds
+			}
+		}
+	} else if pm, err := exif.ExtractMetadata(filePath); err == nil && pm != nil {
 		applyPhotoMeta(meta, pm)
 	}
 	// Best-effort eager thumbnail so the grid renders immediately.
@@ -191,6 +279,162 @@ func (s *PhotoService) UploadPhoto(ctx context.Context, userID, albumID uuid.UUI
 		}()
 	}
 	return photo, nil
+}
+
+// CreateUploadSession initializes a resumable chunked upload (typically for large videos).
+// When expectedSHA256 is supplied and matches an existing active photo, returns (nil, existing, ErrDuplicatePhoto)
+// so mobile clients can skip uploading redundant bytes.
+func (s *PhotoService) CreateUploadSession(
+	ctx context.Context,
+	userID, albumID uuid.UUID,
+	filename, contentType string,
+	totalSize int64,
+	expectedSHA256 string,
+) (*domain.UploadSession, *domain.Photo, error) {
+	if cleanHash := strings.ToLower(strings.TrimSpace(expectedSHA256)); cleanHash != "" {
+		if existing, err := s.repo.FindPhotoByHash(ctx, userID, cleanHash); err == nil && existing != nil {
+			return nil, existing, ErrDuplicatePhoto
+		}
+	}
+	uploadID := uuid.New()
+	tempPath := s.fs.UploadTempPath(uploadID)
+	if err := os.MkdirAll(filepath.Dir(tempPath), 0755); err != nil {
+		return nil, nil, fmt.Errorf("create upload staging dir: %w", err)
+	}
+	f, err := os.OpenFile(tempPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create upload part file: %w", err)
+	}
+	_ = f.Close()
+
+	now := time.Now()
+	sess := &domain.UploadSession{
+		ID:             uploadID,
+		UserID:         userID,
+		AlbumID:        albumID,
+		Filename:       filepath.Base(strings.TrimSpace(filename)),
+		ContentType:    strings.TrimSpace(contentType),
+		TotalSize:      totalSize,
+		UploadedBytes:  0,
+		ExpectedSHA256: strings.ToLower(strings.TrimSpace(expectedSHA256)),
+		TempPath:       tempPath,
+		Status:         "uploading",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if sess.Filename == "" || sess.Filename == "." {
+		sess.Filename = uploadID.String()[:8] + ".mp4"
+	}
+	if err := s.repo.CreateUploadSession(ctx, sess); err != nil {
+		_ = os.Remove(tempPath)
+		return nil, nil, err
+	}
+	return sess, nil, nil
+}
+
+// GetUploadSession returns the current server-side offset and state for uploadID.
+func (s *PhotoService) GetUploadSession(ctx context.Context, userID, uploadID uuid.UUID) (*domain.UploadSession, error) {
+	sess, err := s.repo.GetUploadSession(ctx, uploadID, userID)
+	if err != nil {
+		return nil, ErrUploadSessionNotFound
+	}
+	if info, serr := os.Stat(sess.TempPath); serr == nil {
+		sess.UploadedBytes = info.Size()
+	}
+	return sess, nil
+}
+
+// AppendUploadChunk streams a byte slice starting at offset into the staging file.
+func (s *PhotoService) AppendUploadChunk(ctx context.Context, userID, uploadID uuid.UUID, offset int64, body io.Reader, maxTotalBytes int64) (*domain.UploadSession, error) {
+	sess, err := s.repo.GetUploadSession(ctx, uploadID, userID)
+	if err != nil {
+		return nil, ErrUploadSessionNotFound
+	}
+	unlock := s.lockUploadHash("chunk:" + uploadID.String())
+	defer unlock()
+
+	info, serr := os.Stat(sess.TempPath)
+	if serr != nil {
+		return nil, ErrUploadSessionNotFound
+	}
+	curSize := info.Size()
+	if offset != curSize {
+		sess.UploadedBytes = curSize
+		return sess, ErrChunkOffsetMismatch
+	}
+	if maxTotalBytes > 0 && curSize >= maxTotalBytes {
+		return sess, fmt.Errorf("upload exceeds maximum size (%d bytes)", maxTotalBytes)
+	}
+
+	f, err := os.OpenFile(sess.TempPath, os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("open upload part: %w", err)
+	}
+	var reader io.Reader = body
+	if maxTotalBytes > 0 {
+		remaining := maxTotalBytes - curSize + 1
+		reader = io.LimitReader(body, remaining)
+	}
+	written, copyErr := io.Copy(f, reader)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return nil, fmt.Errorf("write upload chunk: %w", copyErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close upload part: %w", closeErr)
+	}
+	newSize := curSize + written
+	if maxTotalBytes > 0 && newSize > maxTotalBytes {
+		_ = os.Truncate(sess.TempPath, curSize)
+		return nil, fmt.Errorf("upload exceeds maximum size (%d bytes)", maxTotalBytes)
+	}
+	sess.UploadedBytes = newSize
+	if err := s.repo.UpdateUploadSessionProgress(ctx, uploadID, userID, newSize, "uploading"); err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+// CompleteUploadSession validates and promotes the completed staging file into its destination album.
+func (s *PhotoService) CompleteUploadSession(ctx context.Context, userID, uploadID uuid.UUID) (*domain.Photo, error) {
+	sess, err := s.repo.GetUploadSession(ctx, uploadID, userID)
+	if err != nil {
+		return nil, ErrUploadSessionNotFound
+	}
+	unlock := s.lockUploadHash("chunk:" + uploadID.String())
+	defer unlock()
+
+	info, serr := os.Stat(sess.TempPath)
+	if serr != nil || info.Size() == 0 {
+		return nil, fmt.Errorf("upload data missing or empty")
+	}
+	if sess.TotalSize > 0 && info.Size() != sess.TotalSize {
+		sess.UploadedBytes = info.Size()
+		return nil, fmt.Errorf("%w: uploaded %d of %d bytes", ErrChunkOffsetMismatch, info.Size(), sess.TotalSize)
+	}
+
+	f, err := os.Open(sess.TempPath)
+	if err != nil {
+		return nil, fmt.Errorf("open staged upload: %w", err)
+	}
+	photo, upErr := s.UploadPhoto(ctx, userID, sess.AlbumID, f, sess.ContentType, sess.Filename)
+	_ = f.Close()
+	if upErr != nil && !errors.Is(upErr, ErrDuplicatePhoto) {
+		return photo, upErr
+	}
+	_ = os.Remove(sess.TempPath)
+	_ = s.repo.DeleteUploadSession(ctx, uploadID, userID)
+	return photo, upErr
+}
+
+// AbortUploadSession cancels an in-progress chunked upload and deletes its temporary file.
+func (s *PhotoService) AbortUploadSession(ctx context.Context, userID, uploadID uuid.UUID) error {
+	sess, err := s.repo.GetUploadSession(ctx, uploadID, userID)
+	if err != nil {
+		return nil
+	}
+	_ = os.Remove(sess.TempPath)
+	return s.repo.DeleteUploadSession(ctx, uploadID, userID)
 }
 
 func applyPhotoMeta(meta map[string]interface{}, pm *exif.PhotoMeta) {

@@ -52,6 +52,7 @@ services:
           VAULT_TOKEN: ${VAULT_TOKEN:-root}
           STORAGE_PATH: /data/storage
           CACHE_PATH: /data/cache
+          MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-4096}
           JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
           SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-}
           REDIS_ADDR: redis:6379

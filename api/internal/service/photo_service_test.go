@@ -183,9 +183,10 @@ func TestEditPhotoMetadataMergesMobileExifAndGPS(t *testing.T) {
 
 type concurrentUploadStubRepo struct {
 	repository.Repository
-	mu     sync.Mutex
-	album  *domain.Album
-	byHash map[string]*domain.Photo
+	mu       sync.Mutex
+	album    *domain.Album
+	byHash   map[string]*domain.Photo
+	sessions map[uuid.UUID]*domain.UploadSession
 }
 
 func (r *concurrentUploadStubRepo) GetAlbumByID(ctx context.Context, id uuid.UUID) (*domain.Album, error) {
@@ -267,5 +268,95 @@ func TestUploadPhotoConcurrentDeduplicatesCleanly(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != "IMG_TEST.jpg" {
 		t.Fatalf("expected single clean IMG_TEST.jpg in Camera Roll, got %v", entries)
+	}
+}
+
+func (r *concurrentUploadStubRepo) CreateUploadSession(ctx context.Context, sess *domain.UploadSession) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sessions == nil {
+		r.sessions = map[uuid.UUID]*domain.UploadSession{}
+	}
+	copySess := *sess
+	r.sessions[sess.ID] = &copySess
+	return nil
+}
+
+func (r *concurrentUploadStubRepo) GetUploadSession(ctx context.Context, id, userID uuid.UUID) (*domain.UploadSession, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sessions != nil {
+		if s, ok := r.sessions[id]; ok && s.UserID == userID {
+			copySess := *s
+			return &copySess, nil
+		}
+	}
+	return nil, errors.New("not found")
+}
+
+func (r *concurrentUploadStubRepo) UpdateUploadSessionProgress(ctx context.Context, id, userID uuid.UUID, uploadedBytes int64, status string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s, ok := r.sessions[id]; ok && s.UserID == userID {
+		s.UploadedBytes = uploadedBytes
+		s.Status = status
+		return nil
+	}
+	return errors.New("not found")
+}
+
+func (r *concurrentUploadStubRepo) DeleteUploadSession(ctx context.Context, id, userID uuid.UUID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.sessions, id)
+	return nil
+}
+
+func TestPhotoService_ChunkedVideoUploadSession(t *testing.T) {
+	baseDir := t.TempDir()
+	cacheDir := t.TempDir()
+	fsMgr, err := storage.NewFileSystemManager(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsMgr.CachePath = cacheDir
+
+	userID := uuid.New()
+	albumID := uuid.New()
+	repo := &concurrentUploadStubRepo{
+		album:  &domain.Album{ID: albumID, UserID: userID, Title: "Camera Roll"},
+		byHash: map[string]*domain.Photo{},
+	}
+	svc := NewPhotoService(repo, fsMgr, nil)
+
+	// Valid ISO Base Media (MP4) header: [size][ftyp][mp42]
+	mp4Bytes := []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'm', 'p', '4', '2', 0x00, 0x00, 0x00, 0x00, 'm', 'p', '4', '2', 'i', 's', 'o', 'm', 'd', 'a', 't', 'a'}
+	sess, existing, err := svc.CreateUploadSession(context.Background(), userID, albumID, "holiday_4k.mp4", "video/mp4", int64(len(mp4Bytes)), "")
+	if err != nil || existing != nil {
+		t.Fatalf("CreateUploadSession failed: sess=%v existing=%v err=%v", sess, existing, err)
+	}
+
+	// Upload first half
+	if _, err := svc.AppendUploadChunk(context.Background(), userID, sess.ID, 0, bytes.NewReader(mp4Bytes[:14]), 100<<20); err != nil {
+		t.Fatalf("chunk 1 failed: %v", err)
+	}
+	// Wrong offset must fail cleanly with ErrChunkOffsetMismatch and server's true offset
+	if cur, err := svc.AppendUploadChunk(context.Background(), userID, sess.ID, 99, bytes.NewReader([]byte{1}), 100<<20); !errors.Is(err, ErrChunkOffsetMismatch) || cur.UploadedBytes != 14 {
+		t.Fatalf("expected offset mismatch at 14, got cur=%+v err=%v", cur, err)
+	}
+	// Upload second half
+	if _, err := svc.AppendUploadChunk(context.Background(), userID, sess.ID, 14, bytes.NewReader(mp4Bytes[14:]), 100<<20); err != nil {
+		t.Fatalf("chunk 2 failed: %v", err)
+	}
+
+	photo, err := svc.CompleteUploadSession(context.Background(), userID, sess.ID)
+	if err != nil {
+		t.Fatalf("CompleteUploadSession failed: %v", err)
+	}
+	if photo.Metadata["content_type"] != "video/mp4" || photo.Metadata["media_type"] != "video" {
+		t.Fatalf("unexpected video metadata: %+v", photo.Metadata)
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "Camera Roll", "holiday_4k.mp4")); err != nil {
+		t.Fatalf("expected saved video file in Camera Roll: %v", err)
 	}
 }

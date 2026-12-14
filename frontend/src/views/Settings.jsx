@@ -3,8 +3,13 @@ import {
   backfillMetadata,
   fetchAISettings,
   fetchLibrarySettings,
+  photoUrl,
+  previewOrganize,
+  runOrganize,
+  scanDuplicates,
   scanLibrary,
   testAIConnection,
+  trashDuplicates,
   updateAISettings,
   updateLibrarySettings,
 } from '../lib/api';
@@ -63,6 +68,17 @@ export default function Settings() {
     }
   });
   const [metaSyncBusy, setMetaSyncBusy] = useState(false);
+
+  const [dupBusy, setDupBusy] = useState(false);
+  const [dupCleaning, setDupCleaning] = useState(false);
+  const [dupReport, setDupReport] = useState(null);
+
+  const [orgMode, setOrgMode] = useState('place');
+  const [orgSourceAlbumId, setOrgSourceAlbumId] = useState('');
+  const [orgMoveFiles, setOrgMoveFiles] = useState(true);
+  const [orgPruneEmpty, setOrgPruneEmpty] = useState(false);
+  const [orgBusy, setOrgBusy] = useState(false);
+  const [orgResult, setOrgResult] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -156,6 +172,65 @@ export default function Settings() {
       await handleSyncMetadata('exif');
     } else {
       showToast('Metadata sync disabled');
+    }
+  };
+
+  const handleScanDuplicates = async () => {
+    if (dupBusy) return;
+    setDupBusy(true);
+    try {
+      const report = await scanDuplicates();
+      setDupReport(report);
+      if (report.redundant_count === 0) {
+        showToast(`Checked ${report.total_photos_scanned} items — no duplicates found`);
+      } else {
+        showToast(`Found ${report.redundant_count} duplicate(s) across ${report.duplicate_groups} group(s)`);
+      }
+    } catch (err) {
+      showToast(err?.message || 'Duplicate check failed', 'error');
+    } finally {
+      setDupBusy(false);
+    }
+  };
+
+  const handleTrashDuplicates = async (ids = []) => {
+    if (dupCleaning) return;
+    setDupCleaning(true);
+    try {
+      const res = await trashDuplicates(ids);
+      showToast(`Moved ${res?.trashed ?? 0} duplicate(s) to Trash`);
+      const next = await scanDuplicates();
+      setDupReport(next);
+      await lib.refresh?.();
+    } catch (err) {
+      showToast(err?.message || 'Could not clean duplicates', 'error');
+    } finally {
+      setDupCleaning(false);
+    }
+  };
+
+  const handleOrganize = async (dryRun) => {
+    if (orgBusy) return;
+    setOrgBusy(true);
+    try {
+      const payload = {
+        mode: orgMode,
+        source_album_id: orgSourceAlbumId || null,
+        move_files: orgMoveFiles,
+        prune_empty_albums: orgPruneEmpty,
+      };
+      const res = dryRun ? await previewOrganize(payload) : await runOrganize(payload);
+      setOrgResult(res);
+      if (dryRun) {
+        showToast(`Preview: ${res.albums_created} new album(s), ${res.photos_migrated} photo(s) to migrate`);
+      } else {
+        showToast(`Organized ${res.photos_migrated} photo(s) across ${res.albums?.length ?? 0} album(s)`);
+        await lib.refresh?.();
+      }
+    } catch (err) {
+      showToast(err?.message || 'Auto-organize failed', 'error');
+    } finally {
+      setOrgBusy(false);
     }
   };
 
@@ -359,6 +434,220 @@ export default function Settings() {
               {metaSyncBusy ? 'Syncing…' : 'Sync metadata now'}
             </button>
           </div>
+        </section>
+      ) : null}
+
+      {!loading ? (
+        <section className="settings-card" aria-label="Duplicate check" style={{ marginBottom: 22 }}>
+          <div className="settings-section">
+            <p className="kicker">Duplicate Check</p>
+            <p className="small muted" style={{ marginTop: 4 }}>
+              Detect exact duplicate photos or videos across your library and safely move extra copies to Trash while keeping one original.
+            </p>
+          </div>
+
+          <div className="settings-actions" style={{ justifyContent: 'flex-start', marginBottom: dupReport ? 14 : 0 }}>
+            <button
+              type="button"
+              id="settings-duplicate-scan-btn"
+              className="btn btn--dark"
+              onClick={handleScanDuplicates}
+              disabled={dupBusy || dupCleaning}
+            >
+              <Icon name="search" size={16} />
+              {dupBusy ? 'Checking…' : 'Check for duplicates'}
+            </button>
+            {dupReport && dupReport.redundant_count > 0 ? (
+              <button
+                type="button"
+                id="settings-duplicate-trash-btn"
+                className="btn btn--red"
+                onClick={() => handleTrashDuplicates([])}
+                disabled={dupBusy || dupCleaning}
+              >
+                <Icon name="trash" size={16} />
+                {dupCleaning ? 'Moving…' : `Move ${dupReport.redundant_count} duplicate${dupReport.redundant_count === 1 ? '' : 's'} to Trash`}
+              </button>
+            ) : null}
+          </div>
+
+          {dupReport ? (
+            <div style={{ marginTop: 12 }}>
+              <div className="alert alert--success" style={{ marginBottom: dupReport.groups?.length ? 12 : 0 }}>
+                Scanned <strong>{dupReport.total_photos_scanned}</strong> items ·{' '}
+                {dupReport.redundant_count === 0
+                  ? '0 duplicate copies found.'
+                  : `${dupReport.duplicate_groups} duplicate group(s) (${dupReport.redundant_count} redundant copy${dupReport.redundant_count === 1 ? '' : ' copies'}).`}
+              </div>
+              {dupReport.groups?.length > 0 ? (
+                <div style={{ display: 'grid', gap: 10 }}>
+                  {dupReport.groups.slice(0, 12).map((grp) => (
+                    <div
+                      key={grp.file_hash}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 12,
+                        padding: 10,
+                        borderRadius: 12,
+                        border: '1px solid var(--border)',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                        <img
+                          src={photoUrl(grp.keep.photo_id, 'thumb')}
+                          alt={grp.keep.filename}
+                          style={{ width: 44, height: 44, borderRadius: 8, objectFit: 'cover', flexShrink: 0 }}
+                        />
+                        <div className="small">
+                          <div>
+                            <strong>Keep:</strong> {grp.keep.album_title || 'Library'} / <code>{grp.keep.filename}</code>
+                          </div>
+                          <div className="muted">
+                            <strong>Duplicates ({grp.duplicates.length}):</strong>{' '}
+                            {grp.duplicates.map((d) => `${d.album_title || 'Library'} / ${d.filename}`).join(', ')}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        style={{ color: 'var(--red)' }}
+                        disabled={dupCleaning}
+                        onClick={() => handleTrashDuplicates(grp.duplicates.map((d) => d.photo_id))}
+                      >
+                        Trash {grp.duplicates.length}
+                      </button>
+                    </div>
+                  ))}
+                  {dupReport.groups.length > 12 ? (
+                    <p className="hint">Showing first 12 of {dupReport.groups.length} duplicate groups.</p>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
+      {!loading ? (
+        <section className="settings-card" aria-label="Auto-organize albums" style={{ marginBottom: 22 }}>
+          <div className="settings-section">
+            <p className="kicker">Auto-Organize Albums</p>
+            <p className="small muted" style={{ marginTop: 4 }}>
+              Automatically create new albums grouped by Place or Timeline (Months) and migrate matching photos into them.
+            </p>
+          </div>
+
+          <div className="chips" style={{ flexWrap: 'wrap', marginBottom: 14 }} role="group" aria-label="Organize grouping mode">
+            {[
+              { id: 'place', label: 'By Place' },
+              { id: 'month', label: 'Timeline (Months)' },
+              { id: 'place_month', label: 'Place & Month' },
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className="chip chip--soft"
+                aria-pressed={orgMode === opt.id}
+                onClick={() => {
+                  setOrgMode(opt.id);
+                  setOrgResult(null);
+                }}
+              >
+                {orgMode === opt.id ? <Icon name="check" size={14} /> : null}
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="field" style={{ marginBottom: 12 }}>
+            <label className="label" htmlFor="organize-source-album">Source album scope</label>
+            <select
+              id="organize-source-album"
+              className="input"
+              style={{ maxWidth: 320 }}
+              value={orgSourceAlbumId}
+              onChange={(e) => {
+                setOrgSourceAlbumId(e.target.value);
+                setOrgResult(null);
+              }}
+            >
+              <option value="">All library albums</option>
+              {(lib.albums || []).map((alb) => (
+                <option key={alb.id} value={alb.id}>{alb.title}</option>
+              ))}
+            </select>
+          </div>
+
+          <div style={{ display: 'grid', gap: 8, marginBottom: 16 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={orgMoveFiles}
+                onChange={(e) => setOrgMoveFiles(e.target.checked)}
+                disabled={orgBusy}
+              />
+              <span className="small">Move uploaded storage files into the new album folders on disk</span>
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={orgPruneEmpty}
+                onChange={(e) => setOrgPruneEmpty(e.target.checked)}
+                disabled={orgBusy}
+              />
+              <span className="small">Remove empty source albums after all photos migrate</span>
+            </label>
+          </div>
+
+          <div className="settings-actions">
+            <button
+              type="button"
+              id="settings-organize-preview-btn"
+              className="btn btn--ghost"
+              onClick={() => handleOrganize(true)}
+              disabled={orgBusy}
+            >
+              {orgBusy ? 'Working…' : 'Preview albums'}
+            </button>
+            <button
+              type="button"
+              id="settings-organize-run-btn"
+              className="btn btn--dark"
+              onClick={() => handleOrganize(false)}
+              disabled={orgBusy}
+            >
+              <Icon name="sparkle" size={16} />
+              {orgBusy ? 'Organizing…' : 'Auto-organize now'}
+            </button>
+          </div>
+
+          {orgResult ? (
+            <div style={{ marginTop: 14 }}>
+              <div className="alert alert--success">
+                {orgResult.dry_run ? 'Preview: ' : 'Completed: '}
+                <strong>{orgResult.albums_created}</strong> new album(s){orgResult.dry_run ? ' to create' : ' created'} ·{' '}
+                <strong>{orgResult.photos_migrated}</strong> photo(s){orgResult.dry_run ? ' ready to migrate' : ' migrated'}
+                {orgResult.files_moved > 0 ? ` · ${orgResult.files_moved} disk file(s) ${orgResult.dry_run ? 'to move' : 'moved'}` : ''}
+                {orgResult.skipped > 0 ? ` · ${orgResult.skipped} skipped` : ''}
+              </div>
+              {orgResult.albums?.length > 0 ? (
+                <div className="chips" style={{ flexWrap: 'wrap', marginTop: 10 }}>
+                  {orgResult.albums.slice(0, 20).map((a) => (
+                    <span key={a.title} className="chip chip--soft">
+                      {a.created ? '+ New: ' : ''}{a.title} ({a.migrated_count})
+                    </span>
+                  ))}
+                  {orgResult.albums.length > 20 ? (
+                    <span className="hint">+{orgResult.albums.length - 20} more albums</span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </section>
       ) : null}
 

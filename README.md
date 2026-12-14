@@ -1,6 +1,32 @@
-# Photobooth (v1.0)
+# Photobooth (v1.2)
 
-A self-hosted photo library, AI face/scene organizer, memory video studio, and Photoshop-grade browser image editor designed to run cleanly in Docker on Windows, Linux, macOS, and 64-bit Raspberry Pi (`arm64`).
+A self-hosted photo & video library, AI face/scene/spam organizer, trip album builder, memory video studio, and Photoshop-grade browser image editor designed to run cleanly in Docker on Windows, Linux, macOS, and 64-bit Raspberry Pi (`arm64`).
+
+---
+
+## Release Notes
+
+### v1.2 (2026-12-14)
+- **Large Video Sync, Streaming & Playback**:
+  - Added native upload, library folder scanning, and playback for `MP4`, `MOV`, `M4V`, `WebM`, `MKV`, `3GP`, and `AVI` videos.
+  - Added resumable chunked upload sessions (`/api/v1/uploads/sessions` with 8 MB chunks, offset resume, and upfront SHA-256 deduplication) plus streaming multipart uploads up to `MAX_UPLOAD_MB` (`4096` MB default) without proxy buffering.
+  - Installed `ffmpeg` / `ffprobe` in the API image for automatic video frame thumbnails, duration/rotation-aware dimensions, ISO 6709 GPS extraction, and HTTP `206 Partial Content` Range seeking with HTML5 `<video>` playback in the Lightbox.
+- **Smart Spam & Clutter Album**:
+  - Automatically scans active images in the background (`30s` loop) and on demand (`POST /api/v1/albums/spam/scan`) to surface memes, screenshots, receipts, documents, and images with zero detected faces in a smart **Spam** album without moving original folders/albums.
+  - Added one-click **Not spam** whitelisting and **Move to Trash** actions cleanly in **Albums → Spam** (plus `/api/v1/albums/spam/...` REST endpoints for mobile apps).
+- **Duplicate Check**:
+  - Added library-wide SHA-256 duplicate scanning (`POST /api/v1/photos/duplicates/scan`) and one-click redundant cleanup to Trash (`POST /api/v1/photos/duplicates/trash`) in **Settings → Duplicate Check** while always keeping one original per group.
+- **Auto-Organize (Place & Timeline Months)**:
+  - Added **Settings → Auto-Organize Albums** (`POST /api/v1/albums/organize/preview` and `/api/v1/albums/organize`) to group photos by **Place**, **Timeline (Months)**, or **Place & Month**, automatically creating destination albums and migrating photos (including writable storage folders on disk).
+- **Trips (Date-Range Album Builder)**:
+  - Added a **Trips** view (`/api/v1/trips`) where you pick a start and end date to preview matching photos/videos, automatically create a dedicated Trip album, migrate matching media into it, and re-sync later uploads from those trip dates.
+
+### v1.1 (2026-12-14)
+- **Unified Single-Folder Storage**: Mobile/web uploads store clean `<Album>/<filename><ext>` files on disk while thumbnails and rendered videos live in `/data/cache`, allowing `STORAGE_HOST_DIR` and `LIBRARY_HOST_DIR` to share one host photo directory with zero duplicate scanner indexing.
+- **Android EXIF & Places Sync**: Fixed redacted `(0, 0)` GPS EXIF parsing, throttled reverse geocoding with suburb/district fallback, enhanced `PATCH /api/v1/photos/{id}` EXIF merging, and added **Settings → Metadata & Places Sync**.
+
+### v1.0
+- Initial public release: read-only local library scanner + live watcher, OpenCV YuNet/SFace face clustering & auto-tagging, Families & Family Groups, local vision LLM tags, memory highlight videos, Photoshop-grade browser Photo Studio, Trash/Share links, and cross-platform Docker deployment.
 
 ---
 
@@ -123,7 +149,7 @@ Photobooth supports portable `KEY=VALUE` environment/property files alongside cr
    ```
    Optional switches: `-NoBuild`, `-Status`, `-Logs`, `-Down`.
 
-Both scripts start `db`, `redis`, and `vault`, run pending migrations (`001`–`012`), build and launch `api`, `ai-worker`, and `frontend`, and wait until `GET http://127.0.0.1:${API_PORT}/readyz` reports healthy.
+Both scripts start `db`, `redis`, and `vault`, run pending migrations (`001`–`014`), build and launch `api`, `ai-worker`, and `frontend`, and wait until `GET http://127.0.0.1:${API_PORT}/readyz` reports healthy.
 
 ---
 
@@ -144,6 +170,7 @@ Both scripts start `db`, `redis`, and `vault`, run pending migrations (`001`–`
 | `ALLOW_REGISTRATION` | `true` | Set to `false` to disable self-registration on private servers |
 | `LIBRARY_HOST_DIR` | `./library` | Host directory mounted read-only at `/library` |
 | `STORAGE_HOST_DIR` | `./data/storage` | Host directory mounted read-write at `/data/storage` for uploaded & edited photos (can match `LIBRARY_HOST_DIR` for a single unified folder; thumbnails/video cache live in `/data/cache`) |
+| `MAX_UPLOAD_MB` | `4096` | Maximum single/chunked media upload size in MB |
 | `SCAN_INTERVAL` | `60s` | Background full folder scan interval |
 | `WATCH_INTERVAL` | `4s` | Incremental file-watcher polling interval |
 | `INGEST_USER` / `INGEST_PASSWORD` | `ingest` | Account created/used for background folder ingest |
@@ -173,6 +200,6 @@ cd ai_worker && python -m pytest tests -v
 # Frontend TypeScript check & production build
 cd frontend && npm run build
 
-# Full Playwright E2E suite (5 modules) against running Docker stack
-E2E_MOCK_AI_HOST=host.docker.internal E2E_FRONTEND_URL=http://127.0.0.1:3000 python -m pytest tests/e2e -v
+# Full Playwright E2E suite (6 modules) against running Docker stack
+E2E_MOCK_AI_HOST=host.docker.internal E2E_FRONTEND_URL=http://localhost:3000 python -m pytest tests/e2e -v
 ```

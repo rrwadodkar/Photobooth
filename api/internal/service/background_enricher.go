@@ -34,7 +34,16 @@ type BackgroundEnricher struct {
 	repo  repository.Repository
 	faces *FaceService
 	tags  *PhotoTagService
+	spam  *SpamService
 	cfg   EnricherConfig
+}
+
+// SetSpamService attaches an optional SpamService to run periodic automated
+// spam classification alongside face detection and AI metadata enrichment.
+func (e *BackgroundEnricher) SetSpamService(s *SpamService) {
+	if e != nil {
+		e.spam = s
+	}
 }
 
 // NewBackgroundEnricher constructs a BackgroundEnricher with sensible defaults.
@@ -111,8 +120,36 @@ func (e *BackgroundEnricher) Run(ctx context.Context) {
 			e.runMetadataLoop(ctx)
 		}()
 	}
+	if e.spam != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.runSpamLoop(ctx)
+		}()
+	}
 	wg.Wait()
 	log.Println("[enricher] background pipelines stopped")
+}
+
+func (e *BackgroundEnricher) runSpamLoop(ctx context.Context) {
+	sweep := func() {
+		sctx, cancel := context.WithTimeout(ctx, e.cfg.TaskTimeout)
+		defer cancel()
+		if changed, err := e.spam.ScanAllUsers(sctx); err == nil && changed > 0 {
+			log.Printf("[enricher] spam classifier updated %d photo(s)", changed)
+		}
+	}
+	sweep()
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sweep()
+		}
+	}
 }
 
 func (e *BackgroundEnricher) runFaceLoop(ctx context.Context) {

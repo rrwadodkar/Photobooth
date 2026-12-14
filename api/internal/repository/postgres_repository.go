@@ -167,7 +167,7 @@ func (p *PostgresRepository) UpdateAlbum(ctx context.Context, album *domain.Albu
 	return nil
 }
 
-const photoSelectCols = `id, user_id, album_id, file_path, COALESCE(file_hash, ''), metadata, status, is_favorite, deleted_at, created_at, updated_at`
+const photoSelectCols = `id, user_id, album_id, file_path, COALESCE(file_hash, ''), metadata, status, is_favorite, COALESCE(spam_status, ''), COALESCE(spam_reason, ''), deleted_at, created_at, updated_at`
 
 func scanPhoto(scan func(...interface{}) error) (*domain.Photo, error) {
 	var (
@@ -177,7 +177,7 @@ func scanPhoto(scan func(...interface{}) error) (*domain.Photo, error) {
 	)
 	if err := scan(
 		&photo.ID, &photo.UserID, &photo.AlbumID, &photo.FilePath, &photo.FileHash,
-		&metadata, &photo.Status, &photo.IsFavorite, &deletedAt, &photo.CreatedAt, &photo.UpdatedAt,
+		&metadata, &photo.Status, &photo.IsFavorite, &photo.SpamStatus, &photo.SpamReason, &deletedAt, &photo.CreatedAt, &photo.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -233,8 +233,8 @@ func (p *PostgresRepository) ListPhotosByUser(ctx context.Context, userID uuid.U
 
 // CreatePhoto inserts a photo record (metadata + file path + optional hash) into the DB.
 func (p *PostgresRepository) CreatePhoto(ctx context.Context, photo *domain.Photo) error {
-	const q = `INSERT INTO photos (id, user_id, album_id, file_path, file_hash, metadata, status, is_favorite, created_at, updated_at)
-	             VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8, $9, $10)`
+	const q = `INSERT INTO photos (id, user_id, album_id, file_path, file_hash, metadata, status, is_favorite, spam_status, spam_reason, created_at, updated_at)
+	             VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8, $9, $10, $11, $12)`
 	var albumID interface{}
 	if photo.AlbumID != nil && *photo.AlbumID != uuid.Nil {
 		albumID = *photo.AlbumID
@@ -251,7 +251,7 @@ func (p *PostgresRepository) CreatePhoto(ctx context.Context, photo *domain.Phot
 	if err != nil {
 		return fmt.Errorf("marshal photo metadata: %w", err)
 	}
-	_, err = p.db.ExecContext(ctx, q, photo.ID, photo.UserID, albumID, photo.FilePath, photo.FileHash, metadataJSON, status, photo.IsFavorite, photo.CreatedAt, photo.UpdatedAt)
+	_, err = p.db.ExecContext(ctx, q, photo.ID, photo.UserID, albumID, photo.FilePath, photo.FileHash, metadataJSON, status, photo.IsFavorite, photo.SpamStatus, photo.SpamReason, photo.CreatedAt, photo.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("create photo: %w", err)
 	}
@@ -372,9 +372,14 @@ func (p *PostgresRepository) DeleteExpiredTrashedPhotos(ctx context.Context, cut
 	return scanPhotoRows(rows)
 }
 
-// SetPhotoFavorite updates the favorite flag for an active photo.
+// SetPhotoFavorite updates the favorite flag for an active photo (and clears any auto-spam flag when favorited).
 func (p *PostgresRepository) SetPhotoFavorite(ctx context.Context, id, userID uuid.UUID, favorite bool) error {
-	const q = `UPDATE photos SET is_favorite = $3, updated_at = NOW() WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`
+	const q = `UPDATE photos
+	           SET is_favorite = $3,
+	               spam_status = CASE WHEN $3 AND spam_status = 'spam' THEN '' ELSE spam_status END,
+	               spam_reason = CASE WHEN $3 AND spam_status = 'spam' THEN '' ELSE spam_reason END,
+	               updated_at = NOW()
+	           WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`
 	res, err := p.db.ExecContext(ctx, q, id, userID, favorite)
 	if err != nil {
 		return fmt.Errorf("set favorite for photo %q: %w", id, err)
@@ -553,7 +558,7 @@ func (p *PostgresRepository) SearchPhotos(ctx context.Context, userID uuid.UUID,
 		idx++
 	}
 
-	sqlQuery := `SELECT p.id, p.user_id, p.album_id, p.file_path, COALESCE(p.file_hash, ''), p.metadata, p.status, p.is_favorite, p.deleted_at, p.created_at, p.updated_at
+	sqlQuery := `SELECT p.id, p.user_id, p.album_id, p.file_path, COALESCE(p.file_hash, ''), p.metadata, p.status, p.is_favorite, COALESCE(p.spam_status, ''), COALESCE(p.spam_reason, ''), p.deleted_at, p.created_at, p.updated_at
 	             FROM photos p WHERE ` + strings.Join(clauses, " AND ") + ` ORDER BY p.created_at DESC`
 	rows, err := p.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
@@ -825,6 +830,261 @@ func (p *PostgresRepository) DeleteMemoryVideo(ctx context.Context, id, userID u
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("memory video %q not found", id)
+	}
+	return nil
+}
+
+// --- Spam Album & Chunked Upload Sessions ---
+
+// ListSpamPhotos returns active user photos currently classified as spam.
+func (p *PostgresRepository) ListSpamPhotos(ctx context.Context, userID uuid.UUID) ([]*domain.Photo, error) {
+	q := `SELECT ` + photoSelectCols + `
+	      FROM photos
+	      WHERE user_id = $1 AND deleted_at IS NULL AND spam_status = 'spam'
+	      ORDER BY updated_at DESC, created_at DESC`
+	rows, err := p.db.QueryContext(ctx, q, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list spam photos: %w", err)
+	}
+	defer rows.Close()
+	return scanPhotoRows(rows)
+}
+
+// UpdatePhotoSpamStatus sets spam_status and spam_reason for one or more active photos owned by userID.
+func (p *PostgresRepository) UpdatePhotoSpamStatus(ctx context.Context, userID uuid.UUID, photoIDs []uuid.UUID, status, reason string) (int, error) {
+	if len(photoIDs) == 0 {
+		return 0, nil
+	}
+	const q = `UPDATE photos
+	           SET spam_status = $1, spam_reason = $2, updated_at = NOW()
+	           WHERE user_id = $3 AND id = ANY($4) AND deleted_at IS NULL`
+	res, err := p.db.ExecContext(ctx, q, status, reason, userID, pq.Array(photoIDs))
+	if err != nil {
+		return 0, fmt.Errorf("update spam status: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// ScanSpamCandidates returns active user photos along with face_scanned, detected face count,
+// and tagged person count so spam classification can run in a single fast pass.
+func (p *PostgresRepository) ScanSpamCandidates(ctx context.Context, userID uuid.UUID) ([]domain.SpamScanRow, error) {
+	const q = `
+		SELECT p.id, p.user_id, p.album_id, p.file_path, COALESCE(p.file_hash, ''),
+		       p.metadata, p.status, p.is_favorite, COALESCE(p.spam_status, ''), COALESCE(p.spam_reason, ''),
+		       p.deleted_at, p.created_at, p.updated_at,
+		       COALESCE((p.metadata->>'face_scanned')::boolean, FALSE),
+		       (SELECT COUNT(*) FROM detected_faces df WHERE df.photo_id = p.id),
+		       (SELECT COUNT(*) FROM photo_tags pt WHERE pt.photo_id = p.id)
+		FROM photos p
+		WHERE p.user_id = $1 AND p.deleted_at IS NULL
+		ORDER BY p.created_at DESC`
+	rows, err := p.db.QueryContext(ctx, q, userID)
+	if err != nil {
+		return nil, fmt.Errorf("scan spam candidates: %w", err)
+	}
+	defer rows.Close()
+
+	var out []domain.SpamScanRow
+	for rows.Next() {
+		var (
+			ph          domain.Photo
+			metadata    []byte
+			deletedAt   sql.NullTime
+			faceScanned bool
+			faceCount   int
+			tagCount    int
+		)
+		if err := rows.Scan(
+			&ph.ID, &ph.UserID, &ph.AlbumID, &ph.FilePath, &ph.FileHash,
+			&metadata, &ph.Status, &ph.IsFavorite, &ph.SpamStatus, &ph.SpamReason,
+			&deletedAt, &ph.CreatedAt, &ph.UpdatedAt,
+			&faceScanned, &faceCount, &tagCount,
+		); err != nil {
+			return nil, fmt.Errorf("scan spam row: %w", err)
+		}
+		if deletedAt.Valid {
+			t := deletedAt.Time
+			ph.DeletedAt = &t
+		}
+		if len(metadata) > 0 {
+			_ = json.Unmarshal(metadata, &ph.Metadata)
+		}
+		if ph.Metadata == nil {
+			ph.Metadata = map[string]interface{}{}
+		}
+		out = append(out, domain.SpamScanRow{
+			Photo:       &ph,
+			FaceScanned: faceScanned,
+			FaceCount:   faceCount,
+			TagCount:    tagCount,
+		})
+	}
+	return out, rows.Err()
+}
+
+// ListUsersWithPhotos returns distinct user IDs that currently have active photos.
+func (p *PostgresRepository) ListUsersWithPhotos(ctx context.Context) ([]uuid.UUID, error) {
+	const q = `SELECT DISTINCT user_id FROM photos WHERE deleted_at IS NULL`
+	rows, err := p.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list users with photos: %w", err)
+	}
+	defer rows.Close()
+	var ids []uuid.UUID
+	for rows.Next() {
+		var uid uuid.UUID
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		ids = append(ids, uid)
+	}
+	return ids, rows.Err()
+}
+
+func (p *PostgresRepository) CreateUploadSession(ctx context.Context, sess *domain.UploadSession) error {
+	const q = `INSERT INTO upload_sessions (id, user_id, album_id, filename, content_type, total_size, uploaded_bytes, expected_sha256, temp_path, status, created_at, updated_at)
+	           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
+	_, err := p.db.ExecContext(ctx, q,
+		sess.ID, sess.UserID, sess.AlbumID, sess.Filename, sess.ContentType,
+		sess.TotalSize, sess.UploadedBytes, sess.ExpectedSHA256, sess.TempPath,
+		sess.Status, sess.CreatedAt, sess.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("create upload session: %w", err)
+	}
+	return nil
+}
+
+func (p *PostgresRepository) GetUploadSession(ctx context.Context, id, userID uuid.UUID) (*domain.UploadSession, error) {
+	const q = `SELECT id, user_id, album_id, filename, content_type, total_size, uploaded_bytes, expected_sha256, temp_path, status, created_at, updated_at
+	           FROM upload_sessions WHERE id = $1 AND user_id = $2`
+	var s domain.UploadSession
+	if err := p.db.QueryRowContext(ctx, q, id, userID).Scan(
+		&s.ID, &s.UserID, &s.AlbumID, &s.Filename, &s.ContentType,
+		&s.TotalSize, &s.UploadedBytes, &s.ExpectedSHA256, &s.TempPath,
+		&s.Status, &s.CreatedAt, &s.UpdatedAt,
+	); err != nil {
+		return nil, fmt.Errorf("get upload session: %w", err)
+	}
+	return &s, nil
+}
+
+func (p *PostgresRepository) UpdateUploadSessionProgress(ctx context.Context, id, userID uuid.UUID, uploadedBytes int64, status string) error {
+	const q = `UPDATE upload_sessions SET uploaded_bytes = $3, status = $4, updated_at = NOW() WHERE id = $1 AND user_id = $2`
+	res, err := p.db.ExecContext(ctx, q, id, userID, uploadedBytes, status)
+	if err != nil {
+		return fmt.Errorf("update upload session: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("upload session %q not found", id)
+	}
+	return nil
+}
+
+func (p *PostgresRepository) DeleteUploadSession(ctx context.Context, id, userID uuid.UUID) error {
+	const q = `DELETE FROM upload_sessions WHERE id = $1 AND user_id = $2`
+	_, err := p.db.ExecContext(ctx, q, id, userID)
+	if err != nil {
+		return fmt.Errorf("delete upload session: %w", err)
+	}
+	return nil
+}
+
+// --- Trips ---
+
+func (p *PostgresRepository) CreateTrip(ctx context.Context, trip *domain.Trip) error {
+	const q = `INSERT INTO trips (id, user_id, title, description, start_date, end_date, album_id, created_at, updated_at)
+	           VALUES ($1, $2, $3, $4, $5::date, $6::date, $7, $8, $9)`
+	var alb interface{}
+	if trip.AlbumID != nil && *trip.AlbumID != uuid.Nil {
+		alb = *trip.AlbumID
+	}
+	if _, err := p.db.ExecContext(ctx, q,
+		trip.ID, trip.UserID, trip.Title, trip.Description,
+		trip.StartDate, trip.EndDate, alb, trip.CreatedAt, trip.UpdatedAt,
+	); err != nil {
+		return fmt.Errorf("create trip: %w", err)
+	}
+	return nil
+}
+
+func (p *PostgresRepository) ListTrips(ctx context.Context, userID uuid.UUID) ([]*domain.Trip, error) {
+	const q = `
+		SELECT t.id, t.user_id, t.title, COALESCE(t.description, ''),
+		       TO_CHAR(t.start_date, 'YYYY-MM-DD'), TO_CHAR(t.end_date, 'YYYY-MM-DD'),
+		       t.album_id,
+		       COALESCE((SELECT COUNT(*) FROM photos p WHERE p.album_id = t.album_id AND p.deleted_at IS NULL), 0),
+		       (SELECT p.id FROM photos p WHERE p.album_id = t.album_id AND p.deleted_at IS NULL ORDER BY p.is_favorite DESC, p.created_at DESC LIMIT 1),
+		       t.created_at, t.updated_at
+		FROM trips t
+		WHERE t.user_id = $1
+		ORDER BY t.start_date DESC, t.created_at DESC`
+	rows, err := p.db.QueryContext(ctx, q, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list trips: %w", err)
+	}
+	defer rows.Close()
+	out := make([]*domain.Trip, 0)
+	for rows.Next() {
+		var tr domain.Trip
+		if err := rows.Scan(
+			&tr.ID, &tr.UserID, &tr.Title, &tr.Description,
+			&tr.StartDate, &tr.EndDate, &tr.AlbumID,
+			&tr.PhotoCount, &tr.CoverPhotoID, &tr.CreatedAt, &tr.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan trip: %w", err)
+		}
+		out = append(out, &tr)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresRepository) GetTrip(ctx context.Context, id, userID uuid.UUID) (*domain.Trip, error) {
+	const q = `
+		SELECT t.id, t.user_id, t.title, COALESCE(t.description, ''),
+		       TO_CHAR(t.start_date, 'YYYY-MM-DD'), TO_CHAR(t.end_date, 'YYYY-MM-DD'),
+		       t.album_id,
+		       COALESCE((SELECT COUNT(*) FROM photos p WHERE p.album_id = t.album_id AND p.deleted_at IS NULL), 0),
+		       (SELECT p.id FROM photos p WHERE p.album_id = t.album_id AND p.deleted_at IS NULL ORDER BY p.is_favorite DESC, p.created_at DESC LIMIT 1),
+		       t.created_at, t.updated_at
+		FROM trips t
+		WHERE t.id = $1 AND t.user_id = $2`
+	var tr domain.Trip
+	if err := p.db.QueryRowContext(ctx, q, id, userID).Scan(
+		&tr.ID, &tr.UserID, &tr.Title, &tr.Description,
+		&tr.StartDate, &tr.EndDate, &tr.AlbumID,
+		&tr.PhotoCount, &tr.CoverPhotoID, &tr.CreatedAt, &tr.UpdatedAt,
+	); err != nil {
+		return nil, fmt.Errorf("get trip %q: %w", id, err)
+	}
+	return &tr, nil
+}
+
+func (p *PostgresRepository) UpdateTripAlbum(ctx context.Context, id, userID uuid.UUID, albumID *uuid.UUID) error {
+	var alb interface{}
+	if albumID != nil && *albumID != uuid.Nil {
+		alb = *albumID
+	}
+	const q = `UPDATE trips SET album_id = $3, updated_at = NOW() WHERE id = $1 AND user_id = $2`
+	res, err := p.db.ExecContext(ctx, q, id, userID, alb)
+	if err != nil {
+		return fmt.Errorf("update trip album: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("trip %q not found", id)
+	}
+	return nil
+}
+
+func (p *PostgresRepository) DeleteTrip(ctx context.Context, id, userID uuid.UUID) error {
+	const q = `DELETE FROM trips WHERE id = $1 AND user_id = $2`
+	res, err := p.db.ExecContext(ctx, q, id, userID)
+	if err != nil {
+		return fmt.Errorf("delete trip: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("trip %q not found", id)
 	}
 	return nil
 }

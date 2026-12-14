@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -107,8 +108,10 @@ func main() {
 		}()
 	}
 
-	// 3d. Continuous background enricher (face detection, face auto-mapping, AI tags).
+	// 3d. Continuous background enricher (face detection, face auto-mapping, AI tags, spam sweep).
+	spamService := service.NewSpamService(repo)
 	enricher := service.NewBackgroundEnricher(repo, faceService, tagService, service.EnricherConfig{})
+	enricher.SetSpamService(spamService)
 	go enricher.Run(rootCtx)
 
 	// 3e. Background trash purge (items older than 30 days, checked every 6h).
@@ -137,6 +140,11 @@ func main() {
 	h := handler.NewHandler(authService, albumService, vaultClient, aiClient, photoService, fileStore, personService, tagService, faceService, tagService, sc)
 	h.MemoryService = memoryService
 	h.FamilyService = service.NewFamilyService(repo)
+	h.SpamService = spamService
+	h.OrganizeService = service.NewOrganizeService(repo, fileStore, photoService)
+	if mb, err := strconv.ParseInt(os.Getenv("MAX_UPLOAD_MB"), 10, 64); err == nil && mb > 0 {
+		h.MaxUploadBytes = mb << 20
+	}
 	h.ReadyCheck = func(ctx context.Context) error {
 		c, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
@@ -177,6 +185,17 @@ func main() {
 
 	v1.HandleFunc("/albums", h.GetAlbumsHandler).Methods("GET")
 	v1.HandleFunc("/albums", h.CreateAlbumHandler).Methods("POST")
+	v1.HandleFunc("/albums/spam", h.GetSpamAlbumHandler).Methods("GET")
+	v1.HandleFunc("/albums/spam/scan", h.ScanSpamAlbumHandler).Methods("POST")
+	v1.HandleFunc("/albums/spam/not-spam", h.MarkNotSpamHandler).Methods("POST")
+	v1.HandleFunc("/albums/spam/trash", h.MoveSpamToTrashHandler).Methods("POST")
+	v1.HandleFunc("/albums/organize/preview", h.PreviewOrganizeHandler).Methods("POST")
+	v1.HandleFunc("/albums/organize", h.RunOrganizeHandler).Methods("POST")
+	v1.HandleFunc("/trips", h.ListTripsHandler).Methods("GET")
+	v1.HandleFunc("/trips/preview", h.PreviewTripHandler).Methods("POST")
+	v1.HandleFunc("/trips", h.CreateTripHandler).Methods("POST")
+	v1.HandleFunc("/trips/{id}/sync", h.SyncTripHandler).Methods("POST")
+	v1.HandleFunc("/trips/{id}", h.DeleteTripHandler).Methods("DELETE")
 	v1.HandleFunc("/albums/{id}", h.UpdateAlbumHandler).Methods("PUT")
 	v1.HandleFunc("/albums/{id}", h.DeleteAlbumHandler).Methods("DELETE")
 	v1.HandleFunc("/albums/{id}/share", h.CreateAlbumShareHandler).Methods("POST")
@@ -184,9 +203,14 @@ func main() {
 	v1.HandleFunc("/scan", h.ScanHandler).Methods("POST")
 	v1.HandleFunc("/scan/status", h.GetScanStatusHandler).Methods("GET")
 
-	// Photo upload + list (authenticated via JWT).
+	// Photo/video upload (single streaming POST + resumable chunked upload sessions) + list.
 	v1.HandleFunc("/albums/{id}/photos", h.UploadPhotoHandler).Methods("POST")
 	v1.HandleFunc("/albums/{id}/photos", h.ListPhotosHandler).Methods("GET")
+	v1.HandleFunc("/uploads/sessions", h.CreateUploadSessionHandler).Methods("POST")
+	v1.HandleFunc("/uploads/sessions/{id}", h.GetUploadSessionHandler).Methods("GET")
+	v1.HandleFunc("/uploads/sessions/{id}", h.AppendUploadChunkHandler).Methods("PATCH", "PUT")
+	v1.HandleFunc("/uploads/sessions/{id}/complete", h.CompleteUploadSessionHandler).Methods("POST")
+	v1.HandleFunc("/uploads/sessions/{id}", h.AbortUploadSessionHandler).Methods("DELETE")
 
 	// People directory, clustering, merge, + tagging.
 	v1.HandleFunc("/people", h.ListPeopleHandler).Methods("GET")
@@ -223,6 +247,8 @@ func main() {
 	v1.HandleFunc("/search", h.SearchPhotosHandler).Methods("GET")
 	v1.HandleFunc("/photos/backfill", h.BackfillHandler).Methods("POST")
 	v1.HandleFunc("/photos/metadata/backfill", h.BackfillMetadataHandler).Methods("POST")
+	v1.HandleFunc("/photos/duplicates/scan", h.ScanDuplicatesHandler).Methods("POST")
+	v1.HandleFunc("/photos/duplicates/trash", h.TrashDuplicatesHandler).Methods("POST")
 	v1.HandleFunc("/photos/trash", h.ListTrashHandler).Methods("GET")
 	v1.HandleFunc("/photos/trash", h.EmptyTrashHandler).Methods("DELETE")
 	v1.HandleFunc("/photos/batch", h.BatchPhotosHandler).Methods("POST")

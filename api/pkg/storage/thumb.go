@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -12,7 +13,10 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -85,11 +89,60 @@ func (m *FileSystemManager) DetectedFaceCropPath(faceID uuid.UUID) string {
 	return filepath.Join(m.cacheRoot(), ".thumbs", "face_"+faceID.String()+".jpg")
 }
 
+// IsVideoExt reports whether a file path or extension belongs to a supported video format.
+func IsVideoExt(pathOrExt string) bool {
+	ext := strings.ToLower(filepath.Ext(pathOrExt))
+	if ext == "" && strings.HasPrefix(pathOrExt, ".") {
+		ext = strings.ToLower(pathOrExt)
+	}
+	switch ext {
+	case ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".3gp", ".3g2", ".avi":
+		return true
+	default:
+		return false
+	}
+}
+
+func generateVideoThumbnail(srcPath, thumbPath string) error {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return fmt.Errorf("ffmpeg unavailable for video thumbnail: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(thumbPath), 0755); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d.jpg", thumbPath, time.Now().UnixNano())
+	defer os.Remove(tmp)
+
+	scaleFilter := fmt.Sprintf("scale=%d:-2:force_original_aspect_ratio=decrease", defaultThumbMaxEdge)
+	for _, seek := range []string{"1", "0"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		cmd := exec.CommandContext(ctx, ffmpegBin,
+			"-y", "-ss", seek, "-i", srcPath,
+			"-frames:v", "1", "-vf", scaleFilter, "-q:v", "4",
+			tmp,
+		)
+		_ = cmd.Run()
+		cancel()
+		if info, serr := os.Stat(tmp); serr == nil && info.Size() > 0 {
+			return os.Rename(tmp, thumbPath)
+		}
+	}
+	return fmt.Errorf("ffmpeg did not produce video thumbnail for %s", srcPath)
+}
+
 // EnsureThumbnail returns a cached JPEG thumbnail path for srcPath, generating
-// it lazily if missing and honoring EXIF orientation.
+// it lazily if missing and honoring EXIF orientation (or extracting a frame for videos).
 func (m *FileSystemManager) EnsureThumbnail(photoID uuid.UUID, srcPath string) (string, error) {
 	thumbPath := m.ThumbnailPath(photoID)
 	if info, err := os.Stat(thumbPath); err == nil && info.Size() > 0 {
+		return thumbPath, nil
+	}
+
+	if IsVideoExt(srcPath) {
+		if err := generateVideoThumbnail(srcPath, thumbPath); err != nil {
+			return "", err
+		}
 		return thumbPath, nil
 	}
 

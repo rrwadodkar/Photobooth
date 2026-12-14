@@ -47,6 +47,11 @@ func (m *FileSystemManager) cacheRoot() string {
 	return m.BasePath
 }
 
+// UploadTempPath returns the staging path in CachePath for a resumable chunked upload.
+func (m *FileSystemManager) UploadTempPath(uploadID uuid.UUID) string {
+	return filepath.Join(m.cacheRoot(), "uploads", uploadID.String()+".part")
+}
+
 // sanitizeSegment strips path separators, control characters, and Windows-unsafe filename symbols.
 func sanitizeSegment(raw string, fallback string) string {
 	s := strings.TrimSpace(raw)
@@ -173,6 +178,56 @@ func (m *FileSystemManager) saveNamedPhotoTracked(albumName, origFilename, ext s
 		return "", nil, fmt.Errorf("failed to close %s: %w", filePath, closeErr)
 	}
 	return filePath, release, nil
+}
+
+// IsManagedStoragePath reports whether p resides inside BasePath (writable uploaded storage).
+func (m *FileSystemManager) IsManagedStoragePath(p string) bool {
+	if m == nil || strings.TrimSpace(m.BasePath) == "" || strings.TrimSpace(p) == "" {
+		return false
+	}
+	_, err := m.SafePath(p)
+	return err == nil
+}
+
+// MoveManagedFileTracked renames a writable file inside BasePath into
+// BasePath/<destAlbumTitle>/<filename>, keeping the destination path marked
+// in-flight until release() is invoked after updating the database.
+func (m *FileSystemManager) MoveManagedFileTracked(srcPath, destAlbumTitle string, photoID uuid.UUID) (string, func(), error) {
+	cleanSrc, err := m.SafePath(srcPath)
+	if err != nil {
+		return "", nil, err
+	}
+	safeAlbum := sanitizeSegment(destAlbumTitle, "Uploads")
+	destDir := filepath.Join(m.BasePath, safeAlbum)
+	if err := os.MkdirAll(destDir, 0755); err != nil {
+		return "", nil, fmt.Errorf("create target folder %s: %w", destDir, err)
+	}
+	base := filepath.Base(cleanSrc)
+	destPath := filepath.Clean(filepath.Join(destDir, base))
+	if destPath == cleanSrc {
+		return destPath, func() {}, nil
+	}
+	if _, statErr := os.Stat(destPath); statErr == nil {
+		ext := filepath.Ext(base)
+		stem := strings.TrimSuffix(base, ext)
+		destPath = filepath.Clean(filepath.Join(destDir, stem+"_"+photoID.String()[:8]+ext))
+	}
+	m.beginInFlight(destPath)
+	if err := os.Rename(cleanSrc, destPath); err != nil {
+		m.endInFlight(destPath)
+		return "", nil, fmt.Errorf("move file %s -> %s: %w", cleanSrc, destPath, err)
+	}
+	oldDir := filepath.Dir(cleanSrc)
+	if cleanBase := filepath.Clean(m.BasePath); oldDir != cleanBase {
+		_ = os.Remove(oldDir) // removes old album folder only if now empty
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			m.endInFlight(destPath)
+		})
+	}
+	return destPath, release, nil
 }
 
 // SavePhoto saves a photo file to the directory structure: basePath/userID/albumID/photoID.
