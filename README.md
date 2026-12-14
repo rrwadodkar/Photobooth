@@ -143,6 +143,7 @@ Both scripts start `db`, `redis`, and `vault`, run pending migrations (`001`–`
 | `REDIS_PASSWORD` | `""` | Optional Redis password |
 | `ALLOW_REGISTRATION` | `true` | Set to `false` to disable self-registration on private servers |
 | `LIBRARY_HOST_DIR` | `./library` | Host directory mounted read-only at `/library` |
+| `STORAGE_HOST_DIR` | `./data/storage` | Host directory mounted read-write at `/data/storage` for uploaded & edited photos (can match `LIBRARY_HOST_DIR` for a single unified folder; thumbnails/video cache live in `/data/cache`) |
 | `SCAN_INTERVAL` | `60s` | Background full folder scan interval |
 | `WATCH_INTERVAL` | `4s` | Incremental file-watcher polling interval |
 | `INGEST_USER` / `INGEST_PASSWORD` | `ingest` | Account created/used for background folder ingest |

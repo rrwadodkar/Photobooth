@@ -203,7 +203,8 @@ func (h *Handler) DownloadPhotosZipHandler(w http.ResponseWriter, r *http.Reques
 	}
 }
 
-// BackfillMetadataHandler retries AI/EXIF processing on pending or failed photos.
+// BackfillMetadataHandler retries AI/EXIF processing on pending/failed photos,
+// or syncs EXIF + reverse-geocoded places across existing photos when mode=exif.
 func (h *Handler) BackfillMetadataHandler(w http.ResponseWriter, r *http.Request) {
 	userID := GetUserIDFromContext(r.Context())
 	if userID == uuid.Nil {
@@ -214,14 +215,21 @@ func (h *Handler) BackfillMetadataHandler(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusServiceUnavailable, map[string]string{"error": "metadata service unavailable"})
 		return
 	}
+	exifOnly := r.URL.Query().Get("mode") == "exif"
+	runBackfill := func(ctx context.Context) (int, error) {
+		if exifOnly {
+			return h.TagService.SyncExifMetadata(ctx, userID)
+		}
+		return h.TagService.BackfillMetadata(ctx, userID)
+	}
 	if r.URL.Query().Get("async") == "1" {
 		go func() {
-			_, _ = h.TagService.BackfillMetadata(context.Background(), userID)
+			_, _ = runBackfill(context.Background())
 		}()
 		respondJSON(w, http.StatusAccepted, map[string]interface{}{"status": "started"})
 		return
 	}
-	count, err := h.TagService.BackfillMetadata(r.Context(), userID)
+	count, err := runBackfill(r.Context())
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

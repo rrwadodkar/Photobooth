@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  backfillMetadata,
   fetchAISettings,
   fetchLibrarySettings,
   scanLibrary,
@@ -54,6 +55,14 @@ export default function Settings() {
   const [libOptions, setLibOptions] = useState([]);
   const [libSaving, setLibSaving] = useState(false);
   const [libError, setLibError] = useState('');
+  const [metaSyncEnabled, setMetaSyncEnabled] = useState(() => {
+    try {
+      return localStorage.getItem('photobooth_metadata_sync_enabled') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [metaSyncBusy, setMetaSyncBusy] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -114,6 +123,39 @@ export default function Settings() {
       setLibError(err?.message || 'Could not save library folder.');
     } finally {
       setLibSaving(false);
+    }
+  };
+
+  const handleSyncMetadata = async (mode = 'exif') => {
+    if (metaSyncBusy) return;
+    setMetaSyncBusy(true);
+    try {
+      const res = await backfillMetadata(mode === 'ai', mode);
+      if (res?.status === 'started') {
+        showToast('Metadata & AI tag sync started in the background');
+      } else {
+        showToast(`Synced metadata for ${res?.photos_processed ?? 0} photos`);
+      }
+      await lib.refresh?.();
+    } catch (err) {
+      showToast(err?.message || 'Metadata sync failed', 'error');
+    } finally {
+      setMetaSyncBusy(false);
+    }
+  };
+
+  const handleToggleMetadataSync = async (checked) => {
+    setMetaSyncEnabled(checked);
+    try {
+      localStorage.setItem('photobooth_metadata_sync_enabled', checked ? 'true' : 'false');
+    } catch {
+      /* storage unavailable */
+    }
+    if (checked) {
+      showToast('Metadata sync enabled');
+      await handleSyncMetadata('exif');
+    } else {
+      showToast('Metadata sync disabled');
     }
   };
 
@@ -276,6 +318,48 @@ export default function Settings() {
             </button>
           </div>
         </form>
+      ) : null}
+
+      {!loading ? (
+        <section className="settings-card" aria-label="Metadata sync" style={{ marginBottom: 22 }}>
+          <div className="settings-section">
+            <p className="kicker">Metadata & Places Sync</p>
+            <p className="small muted" style={{ marginTop: 4 }}>
+              Re-extract EXIF timestamps, camera info, and GPS locations into Places across your existing library.
+            </p>
+          </div>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', marginBottom: 16 }}>
+            <input
+              id="settings-metadata-sync-toggle"
+              type="checkbox"
+              checked={metaSyncEnabled}
+              onChange={(e) => handleToggleMetadataSync(e.target.checked)}
+              disabled={metaSyncBusy}
+            />
+            <span className="label" style={{ margin: 0 }}>Enable metadata sync</span>
+          </label>
+
+          <div className="settings-actions">
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => handleSyncMetadata('ai')}
+              disabled={metaSyncBusy}
+            >
+              <Icon name="sparkle" size={16} />
+              Retry pending AI tags
+            </button>
+            <button
+              type="button"
+              className="btn btn--dark"
+              onClick={() => handleSyncMetadata('exif')}
+              disabled={metaSyncBusy}
+            >
+              {metaSyncBusy ? 'Syncing…' : 'Sync metadata now'}
+            </button>
+          </div>
+        </section>
       ) : null}
 
       {loading ? (

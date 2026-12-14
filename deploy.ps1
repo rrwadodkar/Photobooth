@@ -108,6 +108,11 @@ if (-not (Test-Path $libDir)) {
     New-Item -ItemType Directory -Path $libDir -Force | Out-Null
     Write-Host "[deploy] Created library folder: $libDir"
 }
+$storageDir = Get-EnvVal "STORAGE_HOST_DIR" "./data/storage"
+if (-not (Test-Path $storageDir)) {
+    New-Item -ItemType Directory -Path $storageDir -Force | Out-Null
+    Write-Host "[deploy] Created storage folder: $storageDir"
+}
 
 Write-Host "[deploy] Starting infrastructure services (db, redis, vault)..."
 docker compose --env-file $EnvFile up -d db redis vault

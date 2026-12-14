@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -152,6 +153,60 @@ func (s *PhotoTagService) BackfillMetadata(ctx context.Context, userID uuid.UUID
 		}
 	}
 	return processed, nil
+}
+
+// SyncExifMetadata re-extracts EXIF metadata (camera, make, dimensions, taken_at,
+// valid non-zero GPS coordinates) and reverse-geocodes missing addresses across
+// all active photos owned by userID without wiping user-supplied tags/places.
+func (s *PhotoTagService) SyncExifMetadata(ctx context.Context, userID uuid.UUID) (int, error) {
+	photos, err := s.repo.ListPhotosByUser(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	updated := 0
+	for _, p := range photos {
+		if ctx.Err() != nil {
+			break
+		}
+		if p.DeletedAt != nil {
+			continue
+		}
+		if p.Metadata == nil {
+			p.Metadata = map[string]interface{}{}
+		}
+		changed := false
+		if pm, err := exif.ExtractMetadata(p.FilePath); err == nil && pm != nil {
+			beforeJSON, _ := json.Marshal(p.Metadata)
+			applyPhotoMeta(p.Metadata, pm)
+			afterJSON, _ := json.Marshal(p.Metadata)
+			if !bytes.Equal(beforeJSON, afterJSON) {
+				changed = true
+			}
+		}
+		// Reverse-geocode valid non-zero coordinates if address is not yet populated.
+		if loc, ok := p.Metadata["location"].(map[string]interface{}); ok {
+			addr, _ := loc["address"].(string)
+			lat, okLat := toFloat64(loc["lat"])
+			lng, okLng := toFloat64(loc["lng"])
+			if strings.TrimSpace(addr) == "" && okLat && okLng && (lat != 0 || lng != 0) {
+				geoCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				resolved, geoErr := geocode.ReverseGeocode(geoCtx, lat, lng)
+				cancel()
+				if geoErr == nil && strings.TrimSpace(resolved) != "" {
+					loc["address"] = resolved
+					p.Metadata["location"] = loc
+					changed = true
+				}
+			}
+		}
+		if changed {
+			p.UpdatedAt = time.Now()
+			if err := s.repo.UpdatePhotoMetadata(ctx, p); err == nil {
+				updated++
+			}
+		}
+	}
+	return updated, nil
 }
 
 // TagPhoto adds a person to a photo, optionally with a normalized bounding box.

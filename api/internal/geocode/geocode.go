@@ -12,8 +12,12 @@ import (
 var (
 	cache      = make(map[string]string)
 	cacheMu    sync.RWMutex
+	rateMu     sync.Mutex
+	lastReqAt  time.Time
 	httpClient = &http.Client{Timeout: 10 * time.Second}
 )
+
+const minNominatimInterval = 1100 * time.Millisecond
 
 // ReverseGeocode returns a concise address for the given coordinates using
 // OpenStreetMap Nominatim (free, no API key required).
@@ -28,6 +32,21 @@ func ReverseGeocode(ctx context.Context, lat, lng float64) (string, error) {
 	cacheMu.RUnlock()
 
 	url := fmt.Sprintf("https://nominatim.openstreetmap.org/reverse?format=json&lat=%.6f&lon=%.6f&zoom=18", lat, lng)
+
+	// Respect Nominatim's 1 req/sec fair-use policy across concurrent upload goroutines.
+	rateMu.Lock()
+	if wait := minNominatimInterval - time.Since(lastReqAt); wait > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			rateMu.Unlock()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+	}
+	lastReqAt = time.Now()
+	rateMu.Unlock()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -47,10 +66,13 @@ func ReverseGeocode(ctx context.Context, lat, lng float64) (string, error) {
 
 	var result struct {
 		Address *struct {
+			Suburb       string `json:"suburb,omitempty"`
+			CityDistrict string `json:"city_district,omitempty"`
 			City         string `json:"city,omitempty"`
 			Town         string `json:"town,omitempty"`
 			Village      string `json:"village,omitempty"`
 			Municipality string `json:"municipality,omitempty"`
+			County       string `json:"county,omitempty"`
 			State        string `json:"state,omitempty"`
 			Country      string `json:"country,omitempty"`
 		} `json:"address,omitempty"`
@@ -62,20 +84,31 @@ func ReverseGeocode(ctx context.Context, lat, lng float64) (string, error) {
 
 	var address string
 	if result.Address != nil {
-		if result.Address.City != "" {
+		switch {
+		case result.Address.City != "":
 			address = result.Address.City
-		} else if result.Address.Town != "" {
+		case result.Address.Town != "":
 			address = result.Address.Town
-		} else if result.Address.Village != "" {
+		case result.Address.Village != "":
 			address = result.Address.Village
-		} else if result.Address.Municipality != "" {
+		case result.Address.Municipality != "":
 			address = result.Address.Municipality
+		case result.Address.Suburb != "":
+			address = result.Address.Suburb
+		case result.Address.CityDistrict != "":
+			address = result.Address.CityDistrict
+		case result.Address.County != "":
+			address = result.Address.County
 		}
 		if result.Address.State != "" && address != "" {
 			address += ", " + result.Address.State
+		} else if result.Address.State != "" {
+			address = result.Address.State
 		}
 		if result.Address.Country != "" && address != "" {
 			address += ", " + result.Address.Country
+		} else if result.Address.Country != "" {
+			address = result.Address.Country
 		}
 	}
 	if address == "" && result.DisplayName != "" {

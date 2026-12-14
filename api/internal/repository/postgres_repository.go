@@ -284,6 +284,32 @@ func (p *PostgresRepository) FindPhotoByHash(ctx context.Context, userID uuid.UU
 	return photo, nil
 }
 
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// ListFilePathsWithPrefix returns distinct recorded photo file_path values
+// (including trashed photos) starting with prefix.
+func (p *PostgresRepository) ListFilePathsWithPrefix(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == "" {
+		return nil, nil
+	}
+	pattern := likeEscaper.Replace(prefix) + "%"
+	const q = `SELECT DISTINCT file_path FROM photos WHERE file_path LIKE $1 ESCAPE '\'`
+	rows, err := p.db.QueryContext(ctx, q, pattern)
+	if err != nil {
+		return nil, fmt.Errorf("list file paths with prefix: %w", err)
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var fp string
+		if err := rows.Scan(&fp); err != nil {
+			return nil, fmt.Errorf("scan file path: %w", err)
+		}
+		paths = append(paths, fp)
+	}
+	return paths, rows.Err()
+}
+
 // DeletePhoto permanently removes a photo and cascades its tags/detected faces.
 func (p *PostgresRepository) DeletePhoto(ctx context.Context, id, userID uuid.UUID) error {
 	const q = `DELETE FROM photos WHERE id = $1 AND user_id = $2`

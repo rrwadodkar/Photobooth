@@ -16,7 +16,7 @@ function lat2y(lat, zoom) {
  */
 export default function PlacesMap({ places = [], onOpenPlace }) {
   const geoPlaces = useMemo(
-    () => places.filter((p) => typeof p.lat === 'number' && typeof p.lng === 'number' && Number.isFinite(p.lat) && Number.isFinite(p.lng)),
+    () => places.filter((p) => typeof p.lat === 'number' && typeof p.lng === 'number' && Number.isFinite(p.lat) && Number.isFinite(p.lng) && (p.lat !== 0 || p.lng !== 0)),
     [places],
   );
 

@@ -155,3 +155,30 @@ func TestExtractGPS_NoExif(t *testing.T) {
 		t.Fatal("expected error for JPEG without EXIF")
 	}
 }
+
+func TestExtractGPS_RejectsRedactedOrZeroGPS(t *testing.T) {
+	dir := t.TempDir()
+
+	// Case 1: Android Scoped Storage redacted GPS (0/0 rationals and \x00 refs)
+	redactedDMS := [3][2]uint32{{0, 0}, {0, 0}, {0, 0}}
+	p1 := filepath.Join(dir, "redacted.jpg")
+	if err := os.WriteFile(p1, buildSyntheticExifJPEG(binary.BigEndian, 0, 0, redactedDMS, redactedDMS, [2]uint32{0, 0}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ExtractGPS(p1); err == nil {
+		t.Fatalf("expected error for redacted 0/0 GPS, got %+v", got)
+	}
+	if meta, err := ExtractMetadata(p1); err == nil && meta.GPS != nil {
+		t.Fatalf("expected nil GPS in ExtractMetadata for redacted GPS, got %+v", meta.GPS)
+	}
+
+	// Case 2: Null Island (0, 0) with zeroed 0/1 rationals
+	zeroDMS := [3][2]uint32{{0, 1}, {0, 1}, {0, 1}}
+	p2 := filepath.Join(dir, "null_island.jpg")
+	if err := os.WriteFile(p2, buildSyntheticExifJPEG(binary.LittleEndian, 'N', 'E', zeroDMS, zeroDMS, [2]uint32{0, 1}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ExtractGPS(p2); err == nil {
+		t.Fatalf("expected error for zeroed (0,0) GPS, got %+v", got)
+	}
+}

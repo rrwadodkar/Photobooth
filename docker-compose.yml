@@ -51,6 +51,7 @@ services:
           VAULT_ADDR: vault:8200
           VAULT_TOKEN: ${VAULT_TOKEN:-root}
           STORAGE_PATH: /data/storage
+          CACHE_PATH: /data/cache
           JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
           SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-}
           REDIS_ADDR: redis:6379
@@ -67,7 +68,10 @@ services:
           INGEST_PASSWORD: ${INGEST_PASSWORD:-ingest}
           INGEST_ALBUM: ${INGEST_ALBUM:-Scans}
     volumes:
-      - storage_data:/data/storage
+      # Local host folder for uploaded/edited photos.
+      - ${STORAGE_HOST_DIR:-./data/storage}:/data/storage
+      # Internal thumbnails, face crops & rendered video cache.
+      - cache_data:/data/cache
       # Read-only photo library mounted into the container; the scanner indexes
       # it in place (references files, never copies/moves them). Override the
       # host folder with LIBRARY_HOST_DIR (e.g. LIBRARY_HOST_DIR=D:/Photos).
@@ -167,6 +171,6 @@ services:
 
 volumes:
   postgres_data:
-  storage_data:
+  cache_data:
   redis_data:
   vault_data:

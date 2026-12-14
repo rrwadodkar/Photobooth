@@ -282,7 +282,7 @@ func (h *Handler) UploadPhotoHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	photo, err := h.PhotoService.UploadPhoto(r.Context(), userID, albumID, file, header.Header.Get("Content-Type"))
+	photo, err := h.PhotoService.UploadPhoto(r.Context(), userID, albumID, file, header.Header.Get("Content-Type"), header.Filename)
 	if err != nil {
 		if errors.Is(err, service.ErrUnsupportedImageType) {
 			respondError(w, http.StatusUnsupportedMediaType, map[string]string{"error": err.Error()})

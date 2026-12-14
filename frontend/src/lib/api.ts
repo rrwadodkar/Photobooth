@@ -291,8 +291,15 @@ export async function downloadPhotosZip(photoIds: string[]): Promise<void> {
 }
 
 /** Retry AI scene tagging + EXIF extraction on pending/failed photos. */
-export async function backfillMetadata(asyncMode = false): Promise<{ photos_processed?: number; status?: string }> {
-  return request(`/photos/metadata/backfill${asyncMode ? '?async=1' : ''}`, { method: 'POST' });
+export async function backfillMetadata(
+  asyncMode = false,
+  mode?: 'ai' | 'exif',
+): Promise<{ photos_processed?: number; status?: string }> {
+  const params = new URLSearchParams();
+  if (asyncMode) params.set('async', '1');
+  if (mode) params.set('mode', mode);
+  const qs = params.toString();
+  return request(`/photos/metadata/backfill${qs ? `?${qs}` : ''}`, { method: 'POST' });
 }
 
 /** Server-side search across photos, tags, people, albums, and dates. */
@@ -355,10 +362,21 @@ export async function emptyTrash(): Promise<{ deleted: number }> {
   return request<{ deleted: number }>('/photos/trash', { method: 'DELETE' });
 }
 
-/** Edit user-supplied metadata (title, description, tags, place) on a photo. */
+/** Edit user-supplied or client-synced metadata on a photo. */
 export async function editPhotoMetadata(
   photoId: string,
-  updates: { title?: string; description?: string; tags?: string[]; place?: string },
+  updates: {
+    title?: string;
+    description?: string;
+    tags?: string[];
+    place?: string;
+    taken_at?: string;
+    camera?: string;
+    make?: string;
+    width?: number;
+    height?: number;
+    gps?: { lat: number; lng: number; alt?: number; accuracy?: number };
+  },
 ): Promise<Photo> {
   return request<Photo>(`/photos/${photoId}`, {
     method: 'PATCH',

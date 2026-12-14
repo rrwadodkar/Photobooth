@@ -13,7 +13,8 @@ import (
 
 // FileSystemManager handles storage operations on the local filesystem.
 type FileSystemManager struct {
-	BasePath string
+	BasePath  string
+	CachePath string // Optional separate root for thumbnails, face crops & rendered videos (defaults to BasePath)
 
 	// LibraryRoot is an optional read-only directory (e.g. a mounted photo
 	// folder) whose absolute paths are referenced in place rather than copied
@@ -22,6 +23,9 @@ type FileSystemManager struct {
 
 	mu                sync.RWMutex
 	extraLibraryRoots []string
+
+	inFlightMu sync.Mutex
+	inFlight   map[string]int
 }
 
 // NewFileSystemManager creates a new FileSystemManager with a given base path.
@@ -34,6 +38,141 @@ func NewFileSystemManager(basePath string) (*FileSystemManager, error) {
 	}
 
 	return &FileSystemManager{BasePath: basePath}, nil
+}
+
+func (m *FileSystemManager) cacheRoot() string {
+	if strings.TrimSpace(m.CachePath) != "" {
+		return m.CachePath
+	}
+	return m.BasePath
+}
+
+// sanitizeSegment strips path separators, control characters, and Windows-unsafe filename symbols.
+func sanitizeSegment(raw string, fallback string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fallback
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r < 32 || r == 127:
+			continue
+		case r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|':
+			b.WriteRune('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	clean := strings.Trim(strings.TrimSpace(b.String()), ".")
+	if clean == "" || clean == "." || clean == ".." {
+		return fallback
+	}
+	return clean
+}
+
+func (m *FileSystemManager) beginInFlight(path string) {
+	clean := filepath.Clean(path)
+	m.inFlightMu.Lock()
+	if m.inFlight == nil {
+		m.inFlight = map[string]int{}
+	}
+	m.inFlight[clean]++
+	m.inFlightMu.Unlock()
+}
+
+func (m *FileSystemManager) endInFlight(path string) {
+	clean := filepath.Clean(path)
+	m.inFlightMu.Lock()
+	if m.inFlight != nil {
+		if n := m.inFlight[clean]; n <= 1 {
+			delete(m.inFlight, clean)
+		} else {
+			m.inFlight[clean] = n - 1
+		}
+	}
+	m.inFlightMu.Unlock()
+}
+
+// IsInFlight reports whether path is currently being written or persisted by
+// an active upload or edit operation before its DB record is committed.
+func (m *FileSystemManager) IsInFlight(path string) bool {
+	clean := filepath.Clean(path)
+	m.inFlightMu.Lock()
+	defer m.inFlightMu.Unlock()
+	return m.inFlight[clean] > 0
+}
+
+// SaveNamedPhoto saves a photo under BasePath/<albumFolder>/<filename><ext> so
+// uploaded photos appear as normal readable image files in the host filesystem.
+func (m *FileSystemManager) SaveNamedPhoto(albumName, origFilename, ext string, photoID uuid.UUID, content io.Reader) (string, error) {
+	filePath, release, err := m.saveNamedPhotoTracked(albumName, origFilename, ext, photoID, content)
+	if release != nil {
+		release()
+	}
+	return filePath, err
+}
+
+func (m *FileSystemManager) saveNamedPhotoTracked(albumName, origFilename, ext string, photoID uuid.UUID, content io.Reader) (string, func(), error) {
+	if ext == "" {
+		ext = ".jpg"
+	}
+	if !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	safeAlbum := sanitizeSegment(albumName, "Uploads")
+	dirPath := filepath.Join(m.BasePath, safeAlbum)
+	if err := os.MkdirAll(dirPath, 0755); err != nil {
+		return "", nil, fmt.Errorf("failed to create directory %s: %w", dirPath, err)
+	}
+
+	base := ""
+	if origFilename != "" {
+		rawBase := filepath.Base(strings.ReplaceAll(origFilename, "\\", "/"))
+		rawStem := strings.TrimSuffix(rawBase, filepath.Ext(rawBase))
+		base = sanitizeSegment(rawStem, "")
+	}
+	if base == "" {
+		base = "photo_" + photoID.String()[:8]
+	}
+
+	// Mark the target path in-flight BEFORE opening O_CREATE|O_EXCL so the
+	// background library scanner never indexes a newly created file during the
+	// EXIF / thumbnail / DB-insert window when sharing the same host folder.
+	filePath := filepath.Join(dirPath, base+ext)
+	m.beginInFlight(filePath)
+	file, err := os.OpenFile(filePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil && os.IsExist(err) {
+		m.endInFlight(filePath)
+		filePath = filepath.Join(dirPath, base+"_"+photoID.String()[:8]+ext)
+		m.beginInFlight(filePath)
+		file, err = os.OpenFile(filePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	}
+	if err != nil {
+		m.endInFlight(filePath)
+		return "", nil, fmt.Errorf("failed to create file %s: %w", filePath, err)
+	}
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			m.endInFlight(filePath)
+		})
+	}
+
+	_, copyErr := io.Copy(file, content)
+	closeErr := file.Close()
+	if copyErr != nil {
+		_ = os.Remove(filePath)
+		release()
+		return "", nil, fmt.Errorf("failed to write content to %s: %w", filePath, copyErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(filePath)
+		release()
+		return "", nil, fmt.Errorf("failed to close %s: %w", filePath, closeErr)
+	}
+	return filePath, release, nil
 }
 
 // SavePhoto saves a photo file to the directory structure: basePath/userID/albumID/photoID.
@@ -163,9 +302,9 @@ func (m *FileSystemManager) DeletePhoto(path string) error {
 	return nil
 }
 
-// SaveVideo persists rendered MP4 bytes under BasePath/userID/videos/videoID.mp4.
+// SaveVideo persists rendered MP4 bytes under cacheRoot/videos/userID/videoID.mp4.
 func (m *FileSystemManager) SaveVideo(userID, videoID uuid.UUID, content []byte) (string, error) {
-	dirPath := filepath.Join(m.BasePath, userID.String(), "videos")
+	dirPath := filepath.Join(m.cacheRoot(), "videos", userID.String())
 	if err := os.MkdirAll(dirPath, 0755); err != nil {
 		return "", fmt.Errorf("create videos dir: %w", err)
 	}
@@ -204,26 +343,27 @@ func (m *FileSystemManager) canonicalizePath(p string) (string, error) {
 	}
 	cleanPath := filepath.Clean(absPath)
 
-	// Compute the absolute, cleaned base path for comparison.
-	baseAbs, err := filepath.Abs(m.BasePath)
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve base path: %w", err)
+	// Compute allowed writable roots (BasePath and optional CachePath).
+	allowed := []string{m.BasePath}
+	if strings.TrimSpace(m.CachePath) != "" && filepath.Clean(m.CachePath) != filepath.Clean(m.BasePath) {
+		allowed = append(allowed, m.CachePath)
 	}
-	baseClean := filepath.Clean(baseAbs)
-
-	// Reject paths (including symlinks) that are not within the base directory.
 	if evalPath, err := filepath.EvalSymlinks(cleanPath); err == nil {
 		cleanPath = evalPath
 	}
-	if evalBase, err := filepath.EvalSymlinks(baseClean); err == nil {
-		baseClean = evalBase
+	for _, root := range allowed {
+		baseAbs, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		baseClean := filepath.Clean(baseAbs)
+		if evalBase, err := filepath.EvalSymlinks(baseClean); err == nil {
+			baseClean = evalBase
+		}
+		rel, err := filepath.Rel(baseClean, cleanPath)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return cleanPath, nil
+		}
 	}
-	rel, err := filepath.Rel(baseClean, cleanPath)
-	if err != nil {
-		return "", fmt.Errorf("path traversal attempt detected: %w", err)
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path traversal attempt detected: %s escapes base path", p)
-	}
-	return cleanPath, nil
+	return "", fmt.Errorf("path traversal attempt detected: %s escapes base path", p)
 }

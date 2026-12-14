@@ -123,6 +123,12 @@ if [[ ! -d "$LIB_DIR" ]]; then
   mkdir -p "$LIB_DIR"
   echo "[deploy] Created library folder: $LIB_DIR"
 fi
+STORAGE_DIR="$(grep -E '^STORAGE_HOST_DIR=' "$ENV_FILE" | head -n1 | cut -d'=' -f2- || true)"
+STORAGE_DIR="${STORAGE_DIR:-./data/storage}"
+if [[ ! -d "$STORAGE_DIR" ]]; then
+  mkdir -p "$STORAGE_DIR"
+  echo "[deploy] Created storage folder: $STORAGE_DIR"
+fi
 
 echo "[deploy] Starting infrastructure services (db, redis, vault)..."
 "${COMPOSE[@]}" up -d db redis vault

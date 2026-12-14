@@ -33,6 +33,29 @@ func (m *FileSystemManager) SavePhotoWithHash(userID, albumID, photoID uuid.UUID
 	return path, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
+// SaveNamedPhotoWithHash writes an image into BasePath/<album>/<filename><ext>
+// while computing its SHA-256 hex digest.
+func (m *FileSystemManager) SaveNamedPhotoWithHash(albumName, origFilename, ext string, photoID uuid.UUID, content io.Reader) (string, string, error) {
+	path, hash, release, err := m.SaveNamedPhotoWithHashTracked(albumName, origFilename, ext, photoID, content)
+	if release != nil {
+		release()
+	}
+	return path, hash, err
+}
+
+// SaveNamedPhotoWithHashTracked behaves like SaveNamedPhotoWithHash, but keeps
+// the destination path marked in-flight via IsInFlight until the caller invokes
+// the returned release callback (typically after persisting to the database).
+func (m *FileSystemManager) SaveNamedPhotoWithHashTracked(albumName, origFilename, ext string, photoID uuid.UUID, content io.Reader) (string, string, func(), error) {
+	hasher := sha256.New()
+	tee := io.TeeReader(content, hasher)
+	path, release, err := m.saveNamedPhotoTracked(albumName, origFilename, ext, photoID, tee)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return path, hex.EncodeToString(hasher.Sum(nil)), release, nil
+}
+
 // HashFile computes the SHA-256 hex digest of an existing file on disk.
 func HashFile(path string) (string, error) {
 	f, err := os.Open(path)
@@ -49,17 +72,17 @@ func HashFile(path string) (string, error) {
 
 // ThumbnailPath returns the cached JPEG thumbnail path for a photo ID.
 func (m *FileSystemManager) ThumbnailPath(photoID uuid.UUID) string {
-	return filepath.Join(m.BasePath, ".thumbs", photoID.String()+".jpg")
+	return filepath.Join(m.cacheRoot(), ".thumbs", photoID.String()+".jpg")
 }
 
 // FaceAvatarPath returns the cached JPEG avatar path for a person ID.
 func (m *FileSystemManager) FaceAvatarPath(personID uuid.UUID) string {
-	return filepath.Join(m.BasePath, ".thumbs", "person_"+personID.String()+".jpg")
+	return filepath.Join(m.cacheRoot(), ".thumbs", "person_"+personID.String()+".jpg")
 }
 
 // DetectedFaceCropPath returns the cached JPEG crop path for a detected face ID.
 func (m *FileSystemManager) DetectedFaceCropPath(faceID uuid.UUID) string {
-	return filepath.Join(m.BasePath, ".thumbs", "face_"+faceID.String()+".jpg")
+	return filepath.Join(m.cacheRoot(), ".thumbs", "face_"+faceID.String()+".jpg")
 }
 
 // EnsureThumbnail returns a cached JPEG thumbnail path for srcPath, generating

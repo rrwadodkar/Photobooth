@@ -16,6 +16,7 @@ type Repository interface {
 	UpdatePhotoFile(ctx context.Context, photoID, userID uuid.UUID, filePath, fileHash string, metadata map[string]interface{}, updatedAt time.Time) error
 	CreatePhoto(ctx context.Context, photo *domain.Photo) error
 	ListPhotosByUser(ctx context.Context, userID uuid.UUID) ([]*domain.Photo, error)
+	ListFilePathsWithPrefix(ctx context.Context, prefix string) ([]string, error)
 	GetPhotosByAlbumID(ctx context.Context, albumID uuid.UUID) ([]*domain.Photo, error)
 	DeletePhoto(ctx context.Context, id, userID uuid.UUID) error
 	SoftDeletePhoto(ctx context.Context, id, userID uuid.UUID) error

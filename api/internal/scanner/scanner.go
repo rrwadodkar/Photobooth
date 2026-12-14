@@ -40,6 +40,14 @@ type Config struct {
 	// walked and referenced in place (e.g. /library). It must also be set as the
 	// filesystem manager's LibraryRoot so serving/auto-tag resolve these paths.
 	LibraryRoot string
+	// StorageRoot is the container path where uploaded and edited photos are
+	// stored (e.g. /data/storage). When LibraryRoot and StorageRoot point to the
+	// same underlying host folder, files already recorded under StorageRoot are
+	// skipped by the library scanner so uploads are never double-indexed.
+	StorageRoot string
+	// IsStorageInFlight optionally reports whether a candidate StorageRoot path
+	// is currently being uploaded/processed before its database record is created.
+	IsStorageInFlight func(storagePath string) bool
 	// Interval is how often the library is rescanned as a safety fallback.
 	Interval time.Duration
 	// WatchInterval controls how often the filesystem fingerprint poll checks
@@ -791,9 +799,16 @@ func (s *Scanner) loadIndexed(ctx context.Context) error {
 }
 
 func countCandidateImages(root string) int {
+	cleanRoot := filepath.Clean(root)
 	total := 0
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d == nil || d.IsDir() {
+	_ = filepath.WalkDir(cleanRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d == nil {
+			return nil
+		}
+		if d.IsDir() {
+			if filepath.Clean(path) != cleanRoot && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if imageExts[strings.ToLower(filepath.Ext(path))] {
@@ -802,6 +817,80 @@ func countCandidateImages(root string) int {
 		return nil
 	})
 	return total
+}
+
+func (s *Scanner) loadManagedStorageRelPaths(ctx context.Context) (map[string]struct{}, error) {
+	cleanLib := strings.TrimSpace(s.cfg.LibraryRoot)
+	cleanStor := strings.TrimSpace(s.cfg.StorageRoot)
+	if cleanLib == "" || cleanStor == "" || s.repo == nil {
+		return nil, nil
+	}
+	cleanStor = filepath.Clean(cleanStor)
+	prefix := cleanStor
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	paths, err := s.repo.ListFilePathsWithPrefix(ctx, prefix)
+	if err != nil {
+		return nil, fmt.Errorf("list managed storage paths: %w", err)
+	}
+	out := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		rel, rerr := filepath.Rel(cleanStor, filepath.Clean(p))
+		if rerr != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		out[filepath.Clean(rel)] = struct{}{}
+	}
+	return out, nil
+}
+
+func sameUnderlyingFile(abs, storCandidate string) bool {
+	if filepath.Clean(abs) == filepath.Clean(storCandidate) {
+		return true
+	}
+	libInfo, lerr := os.Stat(abs)
+	storInfo, serr := os.Stat(storCandidate)
+	if lerr != nil || serr != nil {
+		return false
+	}
+	return os.SameFile(libInfo, storInfo) ||
+		(libInfo.Size() == storInfo.Size() && libInfo.ModTime().Equal(storInfo.ModTime()))
+}
+
+func (s *Scanner) isManagedInStorage(ctx context.Context, abs string, managedRel map[string]struct{}) bool {
+	if strings.TrimSpace(s.cfg.StorageRoot) == "" || strings.TrimSpace(s.cfg.LibraryRoot) == "" {
+		return false
+	}
+	cleanLib := filepath.Clean(s.cfg.LibraryRoot)
+	cleanStor := filepath.Clean(s.cfg.StorageRoot)
+	rel, err := filepath.Rel(cleanLib, filepath.Clean(abs))
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return false
+	}
+	rel = filepath.Clean(rel)
+	storCandidate := filepath.Join(cleanStor, rel)
+
+	if _, ok := managedRel[rel]; ok {
+		return sameUnderlyingFile(abs, storCandidate)
+	}
+	if s.cfg.IsStorageInFlight != nil && s.cfg.IsStorageInFlight(storCandidate) {
+		return true
+	}
+	// Live re-check in case an upload committed to the DB while this walk was in progress.
+	if s.repo != nil && sameUnderlyingFile(abs, storCandidate) {
+		if paths, perr := s.repo.ListFilePathsWithPrefix(ctx, storCandidate); perr == nil {
+			for _, lp := range paths {
+				if filepath.Clean(lp) == storCandidate {
+					if managedRel != nil {
+						managedRel[rel] = struct{}{}
+					}
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (s *Scanner) scanOnceForTarget(ctx context.Context, job *domain.ScanJob, scanRoot string, targetUserID uuid.UUID, indexedSet map[string]indexedEntry) (int, int, error) {
@@ -816,6 +905,10 @@ func (s *Scanner) scanOnceForTarget(ctx context.Context, job *domain.ScanJob, sc
 	}
 
 	resolver, err := newAlbumResolver(ctx, s.repo, targetUserID, s.cfg.Album)
+	if err != nil {
+		return 0, 0, err
+	}
+	managedRel, err := s.loadManagedStorageRelPaths(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -837,6 +930,9 @@ func (s *Scanner) scanOnceForTarget(ctx context.Context, job *domain.ScanJob, sc
 			return nil
 		}
 		if d.IsDir() {
+			if filepath.Clean(path) != filepath.Clean(scanRoot) && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if !imageExts[strings.ToLower(filepath.Ext(path))] {
@@ -857,6 +953,8 @@ func (s *Scanner) scanOnceForTarget(ctx context.Context, job *domain.ScanJob, sc
 			if existing.albumID == nil || (resolver.scansAlbumID != uuid.Nil && *existing.albumID == resolver.scansAlbumID && !strings.EqualFold(targetTitle, s.cfg.Album)) {
 				pendingMoves[targetTitle] = append(pendingMoves[targetTitle], existing.id)
 			}
+		} else if s.isManagedInStorage(ctx, abs, managedRel) {
+			skipped++
 		} else if destAlbumID, aerr := resolver.getOrCreate(ctx, targetTitle); aerr != nil {
 			log.Printf("[scanner] failed to resolve album %q for %q: %v", targetTitle, abs, aerr)
 			failed++

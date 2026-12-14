@@ -77,6 +77,11 @@ def test_people_faces_clusters_merge_and_search(
     for idx in range(3):
         page.locator(".moment").nth(idx).click()
         expect(page.locator(".viewer")).to_be_visible()
+        expect(page.locator(".viewer__img")).to_be_visible(timeout=10000)
+        page.wait_for_function(
+            "() => { const img = document.querySelector('.viewer__img'); return Boolean(img && img.complete && img.naturalWidth > 0); }",
+            timeout=15000,
+        )
         viewer_rect = page.locator(".viewer").bounding_box()
         vp = page.viewport_size
         assert viewer_rect and viewer_rect["x"] == 0 and viewer_rect["y"] == 0 and viewer_rect["width"] == vp["width"], (

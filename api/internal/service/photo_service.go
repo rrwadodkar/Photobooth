@@ -3,17 +3,21 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
 	"photobooth-api/internal/domain"
 	"photobooth-api/internal/exif"
+	"photobooth-api/internal/geocode"
 	"photobooth-api/internal/repository"
 	"photobooth-api/pkg/storage"
 )
@@ -53,11 +57,18 @@ func sniffSafeImageContentType(r io.Reader) (string, io.Reader, error) {
 	return detected, io.MultiReader(bytes.NewReader(head), r), nil
 }
 
+type hashLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // PhotoService handles photo upload, lifecycle (favorites, trash), search, and batch actions.
 type PhotoService struct {
-	repo       repository.Repository
-	fs         *storage.FileSystemManager
-	tagService *PhotoTagService
+	repo         repository.Repository
+	fs           *storage.FileSystemManager
+	tagService   *PhotoTagService
+	hashLocksMu  sync.Mutex
+	hashLocks    map[string]*hashLockEntry
 }
 
 // NewPhotoService wires a repository, filesystem manager, and tag service.
@@ -65,9 +76,60 @@ func NewPhotoService(repo repository.Repository, fs *storage.FileSystemManager, 
 	return &PhotoService{repo: repo, fs: fs, tagService: tagSvc}
 }
 
+// lockUploadHash serializes concurrent uploads of the exact same (user, sha256)
+// so two simultaneous mobile sync requests cannot bypass FindPhotoByHash.
+func (s *PhotoService) lockUploadHash(key string) func() {
+	s.hashLocksMu.Lock()
+	if s.hashLocks == nil {
+		s.hashLocks = make(map[string]*hashLockEntry)
+	}
+	entry, ok := s.hashLocks[key]
+	if !ok {
+		entry = &hashLockEntry{}
+		s.hashLocks[key] = entry
+	}
+	entry.refs++
+	s.hashLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.hashLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(s.hashLocks, key)
+		}
+		s.hashLocksMu.Unlock()
+	}
+}
+
+func extFromMIME(mime string) string {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "image/png":
+		return ".png"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	default:
+		return ".jpg"
+	}
+}
+
+func (s *PhotoService) albumFolderName(ctx context.Context, albumID uuid.UUID) string {
+	if s.repo == nil || albumID == uuid.Nil {
+		return "Uploads"
+	}
+	alb, err := s.repo.GetAlbumByID(ctx, albumID)
+	if err != nil || alb == nil || strings.TrimSpace(alb.Title) == "" {
+		return "Uploads"
+	}
+	return alb.Title
+}
+
 // UploadPhoto saves the image bytes to disk, deduplicates by SHA-256, extracts
 // initial dimensions/EXIF, and persists the metadata row.
-func (s *PhotoService) UploadPhoto(ctx context.Context, userID, albumID uuid.UUID, content io.Reader, contentType string) (*domain.Photo, error) {
+func (s *PhotoService) UploadPhoto(ctx context.Context, userID, albumID uuid.UUID, content io.Reader, contentType string, origFilename ...string) (*domain.Photo, error) {
 	safeType, safeReader, err := sniffSafeImageContentType(content)
 	if err != nil {
 		return nil, err
@@ -75,13 +137,21 @@ func (s *PhotoService) UploadPhoto(ctx context.Context, userID, albumID uuid.UUI
 
 	photoID := uuid.New()
 	now := time.Now()
+	origName := ""
+	if len(origFilename) > 0 {
+		origName = origFilename[0]
+	}
 
-	filePath, fileHash, err := s.fs.SavePhotoWithHash(userID, albumID, photoID, safeReader)
+	albumTitle := s.albumFolderName(ctx, albumID)
+	filePath, fileHash, releaseFile, err := s.fs.SaveNamedPhotoWithHashTracked(albumTitle, origName, extFromMIME(safeType), photoID, safeReader)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseFile()
 
+	unlockHash := s.lockUploadHash(userID.String() + ":" + fileHash)
 	if existing, err := s.repo.FindPhotoByHash(ctx, userID, fileHash); err == nil && existing != nil {
+		unlockHash()
 		_ = s.fs.DeletePhoto(filePath)
 		return existing, ErrDuplicatePhoto
 	}
@@ -106,7 +176,9 @@ func (s *PhotoService) UploadPhoto(ctx context.Context, userID, albumID uuid.UUI
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := s.repo.CreatePhoto(ctx, photo); err != nil {
+	err = s.repo.CreatePhoto(ctx, photo)
+	unlockHash()
+	if err != nil {
 		_ = s.fs.DeletePhoto(filePath)
 		s.fs.DeleteThumbnail(photoID)
 		return nil, err
@@ -241,7 +313,34 @@ func (s *PhotoService) PurgeExpiredTrash(ctx context.Context, maxAge time.Durati
 	return len(purged), nil
 }
 
-// EditPhotoMetadata updates user-editable metadata fields (title, description, tags, place, taken_at).
+func toFloat64(v interface{}) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, !math.IsNaN(n) && !math.IsInf(n, 0)
+	case float32:
+		f := float64(n)
+		return f, !math.IsNaN(f) && !math.IsInf(f, 0)
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	}
+	return 0, false
+}
+
+func toPositiveInt(v interface{}) (int, bool) {
+	f, ok := toFloat64(v)
+	if !ok || f <= 0 {
+		return 0, false
+	}
+	return int(math.Round(f)), true
+}
+
+// EditPhotoMetadata updates editable metadata fields and client-synced EXIF fields
+// (title, description, tags, place, taken_at, camera, make, width, height, gps).
 func (s *PhotoService) EditPhotoMetadata(ctx context.Context, id, userID uuid.UUID, updates map[string]interface{}) (*domain.Photo, error) {
 	photo, err := s.repo.GetPhotoByID(ctx, id)
 	if err != nil {
@@ -253,11 +352,71 @@ func (s *PhotoService) EditPhotoMetadata(ctx context.Context, id, userID uuid.UU
 	if photo.Metadata == nil {
 		photo.Metadata = map[string]interface{}{}
 	}
-	for _, key := range []string{"title", "description", "tags", "place", "taken_at"} {
+	for _, key := range []string{"title", "description", "tags", "place", "taken_at", "camera", "make"} {
 		if val, ok := updates[key]; ok {
 			photo.Metadata[key] = val
 		}
 	}
+	if w, ok := toPositiveInt(updates["width"]); ok {
+		photo.Metadata["width"] = w
+	}
+	if h, ok := toPositiveInt(updates["height"]); ok {
+		photo.Metadata["height"] = h
+	}
+	if w, okW := toPositiveInt(photo.Metadata["width"]); okW {
+		if h, okH := toPositiveInt(photo.Metadata["height"]); okH {
+			photo.Metadata["aspect_ratio"] = float64(w) / float64(h)
+		}
+	}
+
+	if rawGPS, ok := updates["gps"].(map[string]interface{}); ok {
+		lat, okLat := toFloat64(rawGPS["lat"])
+		lng, okLng := toFloat64(rawGPS["lng"])
+		if !okLng {
+			lng, okLng = toFloat64(rawGPS["lon"])
+		}
+		if okLat && okLng && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 && (lat != 0 || lng != 0) {
+			alt, _ := toFloat64(rawGPS["alt"])
+			acc, _ := toFloat64(rawGPS["accuracy"])
+			photo.Metadata["gps"] = map[string]interface{}{
+				"lat":      lat,
+				"lng":      lng,
+				"alt":      alt,
+				"accuracy": acc,
+			}
+
+			loc := map[string]interface{}{
+				"lat": lat,
+				"lng": lng,
+			}
+			// Reuse existing address if coordinates match closely; otherwise reverse-geocode.
+			if prevLoc, okPrev := photo.Metadata["location"].(map[string]interface{}); okPrev {
+				if prevLat, ok1 := toFloat64(prevLoc["lat"]); ok1 {
+					if prevLng, ok2 := toFloat64(prevLoc["lng"]); ok2 {
+						if math.Abs(prevLat-lat) < 0.001 && math.Abs(prevLng-lng) < 0.001 {
+							if addr, _ := prevLoc["address"].(string); addr != "" {
+								loc["address"] = addr
+							}
+						}
+					}
+				}
+			}
+			if _, hasAddr := loc["address"]; !hasAddr {
+				if placeStr, _ := updates["place"].(string); strings.TrimSpace(placeStr) != "" {
+					loc["address"] = strings.TrimSpace(placeStr)
+				} else {
+					geoCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					addr, geoErr := geocode.ReverseGeocode(geoCtx, lat, lng)
+					cancel()
+					if geoErr == nil && strings.TrimSpace(addr) != "" {
+						loc["address"] = addr
+					}
+				}
+			}
+			photo.Metadata["location"] = loc
+		}
+	}
+
 	photo.UpdatedAt = time.Now()
 	if err := s.repo.UpdatePhotoMetadata(ctx, photo); err != nil {
 		return nil, err
@@ -396,10 +555,20 @@ func (s *PhotoService) SaveEditedPhoto(ctx context.Context, userID, photoID uuid
 
 	now := time.Now()
 	cleanMode := strings.ToLower(strings.TrimSpace(mode))
+	albumTitle := s.albumFolderName(ctx, albID)
+	ext := extFromMIME(safeType)
 	if cleanMode == "overwrite" {
-		filePath, fileHash, err := s.fs.SavePhotoWithHash(userID, albID, src.ID, safeReader)
+		baseName, _ := src.Metadata["title"].(string)
+		if t := strings.TrimSpace(title); t != "" {
+			baseName = t
+		}
+		filePath, fileHash, releaseFile, err := s.fs.SaveNamedPhotoWithHashTracked(albumTitle, baseName, ext, src.ID, safeReader)
 		if err != nil {
 			return nil, err
+		}
+		defer releaseFile()
+		if src.FilePath != "" && src.FilePath != filePath && !s.fs.IsLibraryPath(src.FilePath) {
+			_ = s.fs.DeletePhoto(src.FilePath)
 		}
 		meta := cloneMeta(src.Metadata)
 		meta["content_type"] = safeType
@@ -440,10 +609,17 @@ func (s *PhotoService) SaveEditedPhoto(ctx context.Context, userID, photoID uuid
 
 	// Default mode: "copy" — create a new edited photo in the same album.
 	newID := uuid.New()
-	filePath, fileHash, err := s.fs.SavePhotoWithHash(userID, albID, newID, safeReader)
+	copyName := strings.TrimSpace(title)
+	if copyName == "" {
+		if orig, ok := src.Metadata["title"].(string); ok && strings.TrimSpace(orig) != "" {
+			copyName = strings.TrimSpace(orig) + "_edited"
+		}
+	}
+	filePath, fileHash, releaseFile, err := s.fs.SaveNamedPhotoWithHashTracked(albumTitle, copyName, ext, newID, safeReader)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseFile()
 	meta := cloneMeta(src.Metadata)
 	meta["content_type"] = safeType
 	if pm, err := exif.ExtractMetadata(filePath); err == nil && pm != nil {

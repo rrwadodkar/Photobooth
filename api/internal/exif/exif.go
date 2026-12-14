@@ -9,6 +9,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -343,10 +344,23 @@ func parseGPSIFD(tiffData []byte, gpsPos int, order binary.ByteOrder) (*GPSData,
 		return nil, fmt.Errorf("incomplete GPS coordinates in EXIF")
 	}
 
+	validLatRef := latRef == 'N' || latRef == 'n' || latRef == 'S' || latRef == 's'
+	validLngRef := lngRef == 'E' || lngRef == 'e' || lngRef == 'W' || lngRef == 'w'
+	if !validLatRef || !validLngRef {
+		return nil, fmt.Errorf("invalid or redacted GPS reference in EXIF")
+	}
+
 	gpsData := GPSData{
 		Lat: ratioToDecimal(latRatios),
 		Lng: ratioToDecimal(lngRatios),
 		Alt: alt,
+	}
+
+	if math.IsNaN(gpsData.Lat) || math.IsInf(gpsData.Lat, 0) ||
+		math.IsNaN(gpsData.Lng) || math.IsInf(gpsData.Lng, 0) ||
+		gpsData.Lat < 0 || gpsData.Lat > 90 ||
+		gpsData.Lng < 0 || gpsData.Lng > 180 {
+		return nil, fmt.Errorf("out-of-range GPS coordinates in EXIF")
 	}
 
 	if latRef == 'S' || latRef == 's' {
@@ -357,6 +371,10 @@ func parseGPSIFD(tiffData []byte, gpsPos int, order binary.ByteOrder) (*GPSData,
 	}
 	if altRef == 1 {
 		gpsData.Alt = -gpsData.Alt
+	}
+	// Android Scoped Storage / cameras without a GPS fix often write 0/1, 0/1, 0/1.
+	if gpsData.Lat == 0 && gpsData.Lng == 0 {
+		return nil, fmt.Errorf("zeroed GPS coordinates in EXIF")
 	}
 
 	return &gpsData, nil
@@ -405,10 +423,9 @@ func parseRationalArray3(fieldType uint16, count uint32, data []byte, entryStart
 		num := order.Uint32(data[pos : pos+4])
 		den := order.Uint32(data[pos+4 : pos+8])
 		if den == 0 {
-			out[i] = 0
-		} else {
-			out[i] = float64(num) / float64(den)
+			return out, false
 		}
+		out[i] = float64(num) / float64(den)
 	}
 	return out, true
 }

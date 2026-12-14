@@ -31,13 +31,18 @@ export default function Places({ onOpenPhoto }) {
     for (const photo of photos) {
       const meta = photo.metadata || {};
       const loc = meta.location || {};
-      const lat = loc.lat ?? meta.gps?.lat ?? meta.lat;
-      const lng = loc.lng ?? loc.lon ?? meta.gps?.lng ?? meta.lng ?? meta.longitude;
+      const rawLat = loc.lat ?? meta.gps?.lat ?? meta.lat;
+      const rawLng = loc.lng ?? loc.lon ?? meta.gps?.lng ?? meta.lng ?? meta.longitude;
+      const hasCoords = typeof rawLat === 'number' && typeof rawLng === 'number'
+        && Number.isFinite(rawLat) && Number.isFinite(rawLng)
+        && (rawLat !== 0 || rawLng !== 0);
+      const lat = hasCoords ? rawLat : undefined;
+      const lng = hasCoords ? rawLng : undefined;
       const name = loc.address
         || loc.name
         || meta.place
         || meta.location_name
-        || (typeof lat === 'number' && typeof lng === 'number'
+        || (hasCoords
           ? `${lat.toFixed(2)}, ${lng.toFixed(2)}`
           : '');
       if (!name) continue;

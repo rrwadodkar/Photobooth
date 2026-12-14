@@ -86,6 +86,10 @@ type photoEditStubRepo struct {
 	photos map[uuid.UUID]*domain.Photo
 }
 
+func (s *photoEditStubRepo) GetAlbumByID(ctx context.Context, id uuid.UUID) (*domain.Album, error) {
+	return &domain.Album{ID: id, Title: "Test Album"}, nil
+}
+
 func (s *photoEditStubRepo) GetPhotoByID(ctx context.Context, id uuid.UUID) (*domain.Photo, error) {
 	p, ok := s.photos[id]
 	if !ok {

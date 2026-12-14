@@ -14,8 +14,10 @@ REDIS_PASSWORD=
 
 ALLOW_REGISTRATION=false
 
-# Set this to the directory of photos on the target server / Raspberry Pi
+# Set these to directories on the target server / Raspberry Pi.
+# You can set STORAGE_HOST_DIR to the same folder as LIBRARY_HOST_DIR for a single unified photo folder.
 LIBRARY_HOST_DIR=/mnt/photos
+STORAGE_HOST_DIR=/mnt/photos
 SCAN_INTERVAL=60s
 WATCH_INTERVAL=4s
 INGEST_USER=ingest

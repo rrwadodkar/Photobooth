@@ -54,6 +54,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize file storage: %v", err)
 	}
+	if cachePath := os.Getenv("CACHE_PATH"); cachePath != "" {
+		fileStore.CachePath = cachePath
+	}
 
 	// 1c. Read-only library mount: paths under LIBRARY_DIR are served and
 	// auto-tagged in place (referenced, never copied) from the host photo folder.
@@ -87,8 +90,10 @@ func main() {
 	var sc *scanner.Scanner
 	if libraryRoot != "" {
 		scanCfg := scanner.Config{
-			LibraryRoot:   libraryRoot,
-			Interval:      parseDurationEnv("SCAN_INTERVAL", 60*time.Second),
+			LibraryRoot:       libraryRoot,
+			StorageRoot:       storagePath,
+			IsStorageInFlight: fileStore.IsInFlight,
+			Interval:          parseDurationEnv("SCAN_INTERVAL", 60*time.Second),
 			WatchInterval: parseDurationEnv("WATCH_INTERVAL", 4*time.Second),
 			Username:      os.Getenv("INGEST_USER"),
 			Password:      os.Getenv("INGEST_PASSWORD"),

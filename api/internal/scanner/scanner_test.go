@@ -65,6 +65,22 @@ func (r *stubScannerRepo) ListPhotosByUser(ctx context.Context, userID uuid.UUID
 	return out, nil
 }
 
+func (r *stubScannerRepo) ListFilePathsWithPrefix(ctx context.Context, prefix string) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range r.photos {
+		if p != nil && len(p.FilePath) >= len(prefix) && p.FilePath[:len(prefix)] == prefix {
+			if !seen[p.FilePath] {
+				seen[p.FilePath] = true
+				out = append(out, p.FilePath)
+			}
+		}
+	}
+	return out, nil
+}
+
 func (r *stubScannerRepo) CreateAlbum(ctx context.Context, album *domain.Album) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -443,4 +459,123 @@ func TestScanner_WatcherAutoDetectsNewSubfolderAndFile(t *testing.T) {
 	photos, _ := repo.ListPhotosByUser(context.Background(), userID)
 	job := sc.LatestJobForUser(userID)
 	t.Fatalf("watcher did not auto-index new subfolder and photo in time; rev=%d albums=%d photos=%d job=%+v", sc.RevisionForUser(userID), len(albums), len(photos), job)
+}
+
+func TestScanner_UnifiedFolderSkipsUploadedStoragePhotos(t *testing.T) {
+	sharedDir := t.TempDir()
+	mountMirrorDir := t.TempDir()
+	pngBytes := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0}
+
+	ingestID := uuid.New()
+	ownerID := uuid.New()
+	camRollID := uuid.New()
+
+	// Uploaded photo in sharedDir/Camera Roll/mobile.png, also visible via
+	// mountMirrorDir/Camera Roll/mobile.png with identical size & modtime
+	// (simulating Docker bind mounts /data/storage and /library pointing at the same host dir).
+	if err := os.MkdirAll(filepath.Join(sharedDir, "Camera Roll"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(mountMirrorDir, "Camera Roll"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	storFile := filepath.Join(sharedDir, "Camera Roll", "mobile.png")
+	libMirrorFile := filepath.Join(mountMirrorDir, "Camera Roll", "mobile.png")
+	if err := os.WriteFile(storFile, pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(libMirrorFile, pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(storFile, ts, ts)
+	_ = os.Chtimes(libMirrorFile, ts, ts)
+
+	// Unmanaged photo copied manually onto disk (e.g. GoPro folder in C:\photos\Trip)
+	if err := os.MkdirAll(filepath.Join(mountMirrorDir, "Trip"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	tripFile := filepath.Join(mountMirrorDir, "Trip", "beach.png")
+	if err := os.WriteFile(tripFile, pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := &stubScannerRepo{
+		user: &domain.User{ID: ingestID, Username: "ingest"},
+		users: map[uuid.UUID]*domain.User{
+			ingestID: {ID: ingestID, Username: "ingest"},
+			ownerID:  {ID: ownerID, Username: "owner"},
+		},
+		albums: []*domain.Album{
+			{ID: camRollID, UserID: ownerID, Title: "Camera Roll"},
+		},
+		photos: []*domain.Photo{
+			{ID: uuid.New(), UserID: ownerID, AlbumID: &camRollID, FilePath: storFile},
+		},
+	}
+
+	sc := New(repo, nil, nil, Config{
+		LibraryRoot: mountMirrorDir,
+		StorageRoot: sharedDir,
+		Username:    "ingest",
+	})
+	if err := sc.EnsureTargets(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	seen, indexed, err := sc.runScan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen != 2 {
+		t.Fatalf("expected seen=2, got %d", seen)
+	}
+	if indexed != 1 {
+		t.Fatalf("expected only unmanaged Trip/beach.png to be indexed (indexed=1), got %d", indexed)
+	}
+
+	ingestPhotos, _ := repo.ListPhotosByUser(context.Background(), ingestID)
+	if len(ingestPhotos) != 1 || ingestPhotos[0].FilePath != tripFile {
+		t.Fatalf("expected ingest to own only Trip/beach.png, got %+v", ingestPhotos)
+	}
+
+	// Same-path unified test: owner scanning "Camera Roll" directly must also skip mobile.png
+	scSame := New(repo, nil, nil, Config{
+		LibraryRoot: sharedDir,
+		StorageRoot: sharedDir,
+		Username:    "ingest",
+	})
+	seen2, indexed2, err := scSame.scanOnceForTarget(context.Background(), &domain.ScanJob{ID: uuid.New()}, filepath.Join(sharedDir, "Camera Roll"), ownerID, map[string]indexedEntry{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen2 != 1 || indexed2 != 0 {
+		t.Fatalf("expected owner scan on Camera Roll to skip already-stored upload (seen=1, indexed=0), got seen=%d indexed=%d", seen2, indexed2)
+	}
+
+	// Simulate an active in-flight upload on disk whose DB row isn't committed yet.
+	inFlightStor := filepath.Join(sharedDir, "Camera Roll", "inflight.png")
+	inFlightLib := filepath.Join(mountMirrorDir, "Camera Roll", "inflight.png")
+	if err := os.WriteFile(inFlightStor, pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(inFlightLib, pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	scInFlight := New(repo, nil, nil, Config{
+		LibraryRoot: mountMirrorDir,
+		StorageRoot: sharedDir,
+		Username:    "ingest",
+		IsStorageInFlight: func(p string) bool {
+			return filepath.Clean(p) == inFlightStor
+		},
+	})
+	_ = scInFlight.EnsureTargets(context.Background())
+	_ = scInFlight.loadIndexed(context.Background())
+	_, indexed3, err := scInFlight.runScan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if indexed3 != 0 {
+		t.Fatalf("expected in-flight upload to be skipped by scanner, got indexed=%d", indexed3)
+	}
 }
